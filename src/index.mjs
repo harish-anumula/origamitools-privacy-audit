@@ -929,6 +929,7 @@ export function createZeroUploadGuard(page, options = {}) {
   let observedWsCount = 0;
   let inspectedWsHandshakeCount = 0;
   let webrtcMonitored = false;
+  let detached = false;
   let resetGeneration = 0;
   let currentPhase = typeof options.initialPhase === 'string' ? options.initialPhase : 'default';
 
@@ -1225,10 +1226,14 @@ export function createZeroUploadGuard(page, options = {}) {
     }
   };
 
-  const flush = async () => {
+  const waitForSetup = async () => {
     while (pendingSetupChecks.size > 0) {
       await Promise.allSettled([...pendingSetupChecks]);
     }
+  };
+
+  const flush = async () => {
+    await waitForSetup();
     await drainWebRtcEventsFromPages();
     while (pendingHeaderChecks.size > 0) {
       await Promise.allSettled([...pendingHeaderChecks]);
@@ -1929,11 +1934,23 @@ export function createZeroUploadGuard(page, options = {}) {
 
     // Best-effort CDP WebSocket handshake hook when BrowserContext supports Chromium CDP sessions
     if (browserContext && typeof browserContext.newCDPSession === 'function') {
-      Promise.resolve()
+      const cdpPromise = Promise.resolve()
         .then(() => browserContext.newCDPSession(targetPage))
         .then(async (cdp) => {
           if (!cdp || typeof cdp.send !== 'function' || typeof cdp.on !== 'function') return;
+          if (detached) {
+            if (typeof cdp.detach === 'function') {
+              Promise.resolve(cdp.detach()).catch(() => {});
+            }
+            return;
+          }
           await cdp.send('Network.enable');
+          if (detached) {
+            if (typeof cdp.detach === 'function') {
+              Promise.resolve(cdp.detach()).catch(() => {});
+            }
+            return;
+          }
           const onWsCreated = (params) => {
             if (params?.requestId && typeof params.url === 'string') {
               cdpWsUrlByRequestId.set(params.requestId, params.url);
@@ -1989,7 +2006,11 @@ export function createZeroUploadGuard(page, options = {}) {
         })
         .catch(() => {
           // Non-fatal on non-Chromium browsers or mocks without CDP support
+        })
+        .finally(() => {
+          pendingSetupChecks.delete(cdpPromise);
         });
+      pendingSetupChecks.add(cdpPromise);
     }
   };
 
@@ -2112,6 +2133,7 @@ export function createZeroUploadGuard(page, options = {}) {
   }
 
   const detach = () => {
+    detached = true;
     const off = typeof page.off === 'function' ? page.off.bind(page) : page.removeListener?.bind(page);
     if (off) {
       off('request', onRequest);
@@ -2178,6 +2200,9 @@ export function createZeroUploadGuard(page, options = {}) {
       } finally {
         currentPhase = prev;
       }
+    },
+    get ready() {
+      return waitForSetup();
     },
     flush,
     inspectRequest: onRequest,

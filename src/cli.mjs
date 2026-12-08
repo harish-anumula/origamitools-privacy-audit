@@ -14,10 +14,13 @@ const __filename = fileURLToPath(import.meta.url);
 function isPrivateIpv4Octets(a, b) {
   if (a === 0) return true; // 0.0.0.0/8 (unspecified / this network)
   if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale / Alibaba Cloud metadata)
   if (a === 127) return true; // 127.0.0.0/8 (loopback)
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (RFC2544 benchmark)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
   return false;
 }
 
@@ -101,6 +104,10 @@ export function isPrivateIp(rawIp) {
       // IPv4-compatible IPv6 ::a.b.c.d
       return isPrivateIpv4Octets(g[6] >> 8, g[6] & 0xff);
     }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return true; // 64:ff9b::/96 (NAT64 well-known prefix)
+    }
+    if (g[0] === 0x2002) return true; // 2002::/16 (6to4 IPv4-embedding prefix)
     if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA)
     if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
     return false;
@@ -151,6 +158,78 @@ async function assertHostNotPrivate(hostname, lookupFn) {
       );
     }
   }
+}
+
+const BODY_DROP_HEADERS = new Set([
+  'content-length',
+  'content-type',
+  'content-encoding',
+  'content-language',
+  'content-location',
+]);
+const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+]);
+
+async function readBaseRequestHeaders(req) {
+  const sync = typeof req.headers === 'function' ? req.headers() : null;
+  let all = null;
+  if (typeof req.allHeaders === 'function') {
+    try {
+      all = await req.allHeaders();
+    } catch {
+      all = null;
+    }
+  }
+  const merged = {};
+  const seenLower = new Set();
+  if (all && typeof all === 'object') {
+    for (const [k, v] of Object.entries(all)) {
+      const lower = k.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
+        merged[k] = v;
+      }
+    }
+  }
+  if (sync && typeof sync === 'object') {
+    for (const [k, v] of Object.entries(sync)) {
+      const lower = k.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
+        merged[k] = v;
+      }
+    }
+  }
+  return merged;
+}
+
+function sanitizeRedirectHeaders(
+  rawHeaders,
+  { dropBodyHeaders = false, dropAuthAndCookie = false, prevOrigin = '', isProtocolDowngrade = false } = {}
+) {
+  const sanitized = {};
+  if (!rawHeaders || typeof rawHeaders !== 'object') return sanitized;
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    const lower = key.toLowerCase();
+    if (lower === 'host' || lower.startsWith(':')) continue;
+    if (dropBodyHeaders && BODY_DROP_HEADERS.has(lower)) continue;
+    if (dropAuthAndCookie && CROSS_ORIGIN_SENSITIVE_HEADERS.has(lower)) continue;
+    if (lower === 'referer') {
+      if (isProtocolDowngrade) continue;
+      if (dropAuthAndCookie) {
+        // Match browser default strict-origin-when-cross-origin: never disclose path or query across origins.
+        if (prevOrigin) {
+          sanitized[key] = `${prevOrigin}/`;
+        }
+        continue;
+      }
+    }
+    sanitized[key] = value;
+  }
+  return sanitized;
 }
 
 export function formatHelp() {
@@ -448,7 +527,9 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         }
         try {
           let currentUrl = reqUrl;
+          let currentOrigin = reqParsed.origin;
           let currentMethod = typeof req.method === 'function' ? String(req.method() || 'GET').toUpperCase() : 'GET';
+          let currentHeaders = null;
           let bodyDropped = false;
           let res = await route.fetch({ maxRedirects: 0 });
           let hops = 0;
@@ -480,50 +561,40 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
               await route.abort('blockedbyclient');
               return;
             }
+            const prevOrigin = currentOrigin;
+            const prevProtocol = new URL(currentUrl).protocol;
+            const crossOriginHop = nextParsed.origin !== prevOrigin;
+            const isProtocolDowngrade = prevProtocol === 'https:' && nextParsed.protocol === 'http:';
             const status = res.status();
             const dropBodyNow = status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST');
             if (dropBodyNow) {
               currentMethod = 'GET';
               bodyDropped = true;
             }
+            if (currentHeaders === null) {
+              currentHeaders = await readBaseRequestHeaders(req);
+            }
+            const hopHeaders = sanitizeRedirectHeaders(currentHeaders, {
+              dropBodyHeaders: bodyDropped,
+              dropAuthAndCookie: crossOriginHop,
+              prevOrigin,
+              isProtocolDowngrade,
+            });
+            currentHeaders = hopHeaders;
+            currentOrigin = nextParsed.origin;
             currentUrl = nextParsed.toString();
             // Feed internally-followed redirect hops into the privacy guard so third-party origins,
             // marker leaks in Location URLs, and forwarded headers are audited just like browser hops.
             if (typeof guard.inspectRequest === 'function') {
-              const syncReqHeaders = typeof req.headers === 'function' ? req.headers() : {};
-              const hopHeaders =
-                syncReqHeaders && typeof syncReqHeaders === 'object' ? { ...syncReqHeaders } : {};
-              delete hopHeaders.host;
-              delete hopHeaders.Host;
-              if (bodyDropped) {
-                delete hopHeaders['content-length'];
-                delete hopHeaders['Content-Length'];
-                delete hopHeaders['content-type'];
-                delete hopHeaders['Content-Type'];
-              }
               const hopUrl = currentUrl;
               const hopMethod = currentMethod;
               const hopBodyDropped = bodyDropped;
+              const inspectedHopHeaders = { ...hopHeaders };
               guard.inspectRequest({
                 url: () => hopUrl,
                 method: () => hopMethod,
-                headers: () => hopHeaders,
-                allHeaders: async () => {
-                  if (typeof req.allHeaders === 'function') {
-                    const all = await req.allHeaders();
-                    const merged = all && typeof all === 'object' ? { ...all } : { ...hopHeaders };
-                    delete merged.host;
-                    delete merged.Host;
-                    if (hopBodyDropped) {
-                      delete merged['content-length'];
-                      delete merged['Content-Length'];
-                      delete merged['content-type'];
-                      delete merged['Content-Type'];
-                    }
-                    return merged;
-                  }
-                  return hopHeaders;
-                },
+                headers: () => inspectedHopHeaders,
+                allHeaders: async () => inspectedHopHeaders,
                 postDataBuffer: () =>
                   hopBodyDropped || typeof req.postDataBuffer !== 'function' ? null : req.postDataBuffer(),
                 isNavigationRequest: () => false,
@@ -535,6 +606,7 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
             res = await route.fetch({
               url: currentUrl,
               method: currentMethod,
+              headers: hopHeaders,
               ...(bodyDropped ? { postData: '' } : {}),
               maxRedirects: 0,
             });
@@ -545,6 +617,8 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         }
       });
     }
+
+    await guard.ready;
 
     let navRes = null;
     let navigationError = null;
