@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run unit test suite
+        run: npm test
+      - name: CLI --help smoke check
+        run: node src/cli.mjs --help
+      - name: Consumer ESM import check
+        run: node --input-type=module -e "import { createZeroUploadGuard, findMarkerHits } from './src/index.mjs'; if (typeof createZeroUploadGuard !== 'function' || typeof findMarkerHits !== 'function') process.exit(1);"

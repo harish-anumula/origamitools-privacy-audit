@@ -1,0 +1,53 @@
+{
+  "name": "@origamitools/privacy-audit",
+  "version": "0.2.0",
+  "license": "MIT",
+  "author": "Harish Anumula",
+  "description": "Zero-upload network & WebSocket Playwright audit helper verifying 0 bytes of document egress and zero secret-marker leaks across all HTTP methods.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./cli": "./src/cli.mjs"
+  },
+  "bin": {
+    "privacy-audit": "./src/cli.mjs",
+    "origamitools-privacy-audit": "./src/cli.mjs"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "playwright": ">=1.55.1",
+    "playwright-core": ">=1.55.1"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    },
+    "playwright-core": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "privacy",
+    "zero-upload",
+    "playwright",
+    "network-audit",
+    "websocket",
+    "security",
+    "origamitools"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harish-anumula/origamitools-privacy-audit.git"
+  }
+}

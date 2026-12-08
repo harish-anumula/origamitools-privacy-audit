@@ -1,0 +1,1420 @@
+// @origamitools/privacy-audit (MIT License)
+// Reusable zero-upload network & WebSocket auditor for browser-local web apps.
+// Inspects ALL HTTP methods (GET, HEAD, POST, PUT, PATCH, DELETE, etc.) and
+// WebSocket handshakes/frames for origin violations, secret-marker leaks, and
+// telemetry schema drift across success, error, and cancellation flows.
+
+const IGNORED_PROTOCOLS = new Set(['blob:', 'data:', 'about:', 'javascript:']);
+const READ_ONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const SENSITIVE_TELEMETRY_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
+const DEFAULT_MAX_TELEMETRY_BYTES = 4096;
+const DEFAULT_MAX_FIELD_LENGTH = 256;
+const DEFAULT_MAX_GET_QUERY_BYTES = 2048;
+
+function normalizeOrigin(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`Invalid origin: ${String(raw)}`);
+  }
+  const parsed = new URL(raw.trim());
+  if (parsed.protocol === 'ws:') return `http://${parsed.host}`;
+  if (parsed.protocol === 'wss:') return `https://${parsed.host}`;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported origin protocol in "${raw}"`);
+  }
+  return parsed.origin;
+}
+
+function normalizePathname(pathname) {
+  if (typeof pathname !== 'string' || !pathname.startsWith('/')) {
+    throw new Error(`Telemetry pathname must start with "/": ${String(pathname)}`);
+  }
+  return pathname;
+}
+
+function toBase64(str) {
+  return Buffer.from(str, 'utf8').toString('base64');
+}
+
+function toBase64Url(str) {
+  return Buffer.from(str, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+/**
+ * Normalize synthetic secret markers (array of strings or structured
+ * { filename, content, password, custom } object) into compiled detectors.
+ */
+export function normalizeMarkers(markersInput) {
+  const rawList = [];
+  if (Array.isArray(markersInput)) {
+    rawList.push(...markersInput);
+  } else if (markersInput && typeof markersInput === 'object') {
+    for (const key of ['filename', 'content', 'password']) {
+      if (typeof markersInput[key] === 'string') rawList.push(markersInput[key]);
+      else if (Array.isArray(markersInput[key])) rawList.push(...markersInput[key]);
+    }
+    if (Array.isArray(markersInput.custom)) {
+      rawList.push(...markersInput.custom);
+    }
+  } else if (typeof markersInput === 'string') {
+    rawList.push(markersInput);
+  }
+
+  const seen = new Set();
+  const compiled = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const value = item.trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    const b64 = toBase64(value);
+    const b64NoPad = b64.replace(/=+$/g, '');
+    const b64Url = toBase64Url(value);
+    const urlEncoded = encodeURIComponent(value);
+    compiled.push({
+      marker: value,
+      lower: value.toLowerCase(),
+      urlEncodedLower: urlEncoded.toLowerCase(),
+      b64,
+      b64NoPad,
+      b64Url,
+    });
+  }
+  return compiled;
+}
+
+const MAX_B64_CANDIDATES = 256;
+const MAX_B64_SCAN_CHARS = 65_536;
+const BASE64_CANDIDATE_RE = /[A-Za-z0-9+/_-]{12,}={0,2}/g;
+
+function resilientDecodePercentEncoded(str) {
+  if (typeof str !== 'string' || !str.includes('%')) return str;
+  return str.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+    try {
+      return decodeURIComponent(seq);
+    } catch {
+      const bytes = [];
+      for (let i = 0; i < seq.length; i += 3) {
+        bytes.push(parseInt(seq.slice(i + 1, i + 3), 16));
+      }
+      return Buffer.from(bytes).toString('utf8');
+    }
+  });
+}
+
+function decodeBase64Candidate(raw) {
+  if (typeof raw !== 'string') return '';
+  const unpadded = raw.replace(/=+$/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (unpadded.length < 8) return '';
+  const rem = unpadded.length % 4;
+  if (rem === 1) return '';
+  const padded = rem === 0 ? unpadded : unpadded + '='.repeat(4 - rem);
+  try {
+    return Buffer.from(padded, 'base64').toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function maybeDecodeBase64Text(str) {
+  if (typeof str !== 'string') return '';
+  const trimmed = str.trim();
+  if (trimmed.length < 8 || trimmed.length > 131_072) return '';
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(trimmed)) return '';
+  return decodeBase64Candidate(trimmed);
+}
+
+function collectDecodedBase64CandidatesLower(sources) {
+  const decodedChunks = [];
+  const seenCandidates = new Set();
+  let candidateCount = 0;
+  let scannedChars = 0;
+
+  const tryDecode = (cand) => {
+    if (candidateCount >= MAX_B64_CANDIDATES || scannedChars >= MAX_B64_SCAN_CHARS) {
+      return false;
+    }
+    if (cand.length < 12 || seenCandidates.has(cand)) return true;
+    const remaining = MAX_B64_SCAN_CHARS - scannedChars;
+    const bounded = cand.length > remaining ? cand.slice(0, remaining) : cand;
+    seenCandidates.add(cand);
+    candidateCount += 1;
+    scannedChars += bounded.length;
+    const decoded = decodeBase64Candidate(bounded);
+    if (decoded) {
+      decodedChunks.push(decoded.toLowerCase());
+    }
+    return true;
+  };
+
+  for (const src of sources) {
+    if (typeof src !== 'string' || src.length < 12) continue;
+    if (candidateCount >= MAX_B64_CANDIDATES || scannedChars >= MAX_B64_SCAN_CHARS) break;
+    BASE64_CANDIDATE_RE.lastIndex = 0;
+    let match;
+    while ((match = BASE64_CANDIDATE_RE.exec(src)) !== null) {
+      const cand = match[0];
+      if (!tryDecode(cand)) break;
+      // URL paths use `/` as a separator while standard base64 uses `/` as an alphabet char;
+      // also decode `/`-delimited path segments so prefix length cannot shift quartet alignment.
+      if (cand.includes('/')) {
+        for (const seg of cand.split('/')) {
+          if (seg.length >= 12 && !tryDecode(seg)) break;
+        }
+      }
+    }
+  }
+
+  return decodedChunks;
+}
+
+/**
+ * Scan a string or Buffer for any synthetic secret markers (raw, case-insensitive,
+ * URL-encoded, base64, base64url, or inside base64-encoded payloads/substrings).
+ */
+export function findMarkerHits(input, compiledMarkers) {
+  if (!compiledMarkers || compiledMarkers.length === 0 || input == null) return [];
+
+  const text = Buffer.isBuffer(input)
+    ? input.toString('utf8')
+    : input instanceof Uint8Array
+      ? Buffer.from(input).toString('utf8')
+      : String(input);
+
+  const latin1Lower =
+    Buffer.isBuffer(input)
+      ? input.toString('latin1').toLowerCase()
+      : input instanceof Uint8Array
+        ? Buffer.from(input).toString('latin1').toLowerCase()
+        : '';
+
+  if (!text && !latin1Lower) return [];
+
+  const lower = text.toLowerCase();
+  const decodedUriRawOnce = resilientDecodePercentEncoded(text);
+  const decodedUriPlusOnce = resilientDecodePercentEncoded(text.replace(/\+/g, ' '));
+  const decodedUriRawTwice = resilientDecodePercentEncoded(decodedUriRawOnce);
+  const decodedUriPlusTwice = resilientDecodePercentEncoded(decodedUriPlusOnce);
+  const decodedUriLower = `${decodedUriRawOnce}\n${decodedUriPlusOnce}\n${decodedUriRawTwice}\n${decodedUriPlusTwice}`.toLowerCase();
+
+  const decodedWholeB64 = maybeDecodeBase64Text(text);
+  const decodedWholeB64Lower = decodedWholeB64 ? decodedWholeB64.toLowerCase() : '';
+  const b64Sources =
+    decodedUriRawOnce !== text ? [text, decodedUriRawOnce] : [text];
+  const decodedSubB64Chunks = collectDecodedBase64CandidatesLower(b64Sources);
+
+  const hits = [];
+  for (const m of compiledMarkers) {
+    if (lower.includes(m.lower) || (latin1Lower && latin1Lower.includes(m.lower))) {
+      hits.push({ marker: m.marker, encoding: 'plain' });
+    } else if (decodedUriLower.includes(m.lower) || lower.includes(m.urlEncodedLower)) {
+      hits.push({ marker: m.marker, encoding: 'url-encoded' });
+    } else if (text.includes(m.b64) || (m.b64NoPad.length >= 6 && text.includes(m.b64NoPad))) {
+      hits.push({ marker: m.marker, encoding: 'base64' });
+    } else if (m.b64Url.length >= 6 && text.includes(m.b64Url)) {
+      hits.push({ marker: m.marker, encoding: 'base64url' });
+    } else if (
+      (decodedWholeB64Lower && decodedWholeB64Lower.includes(m.lower)) ||
+      decodedSubB64Chunks.some((chunk) => chunk.includes(m.lower))
+    ) {
+      hits.push({ marker: m.marker, encoding: 'decoded-base64' });
+    }
+  }
+  return hits;
+}
+
+/**
+ * Normalize explicit telemetry allowlist rules.
+ * Every rule MUST bind an exact origin AND an exact pathname — pathname-only
+ * matching across arbitrary origins is never permitted.
+ */
+export function normalizeTelemetryRules(rulesInput = []) {
+  if (!Array.isArray(rulesInput)) {
+    throw new Error('allowedTelemetry must be an array of { origin, pathname, allowedFields } rules');
+  }
+  return rulesInput.map((rule, index) => {
+    if (!rule || typeof rule !== 'object') {
+      throw new Error(`allowedTelemetry[${index}] must be an object`);
+    }
+    if (!rule.origin || !rule.pathname) {
+      throw new Error(
+        `allowedTelemetry[${index}] must explicitly specify both "origin" and "pathname" (pathname-only allowlisting is forbidden)`
+      );
+    }
+    const origin = normalizeOrigin(rule.origin);
+    const pathname = normalizePathname(rule.pathname);
+    const methods = new Set(
+      (Array.isArray(rule.methods) && rule.methods.length > 0 ? rule.methods : ['POST']).map((m) =>
+        String(m).toUpperCase()
+      )
+    );
+    const allowedFields = Array.isArray(rule.allowedFields)
+      ? new Set(rule.allowedFields.map((k) => String(k)))
+      : null;
+    const allowedQueryKeys = Array.isArray(rule.allowedQueryKeys)
+      ? new Set(rule.allowedQueryKeys.map((k) => String(k)))
+      : null;
+    const maxBytes =
+      typeof rule.maxBytes === 'number' && rule.maxBytes > 0
+        ? rule.maxBytes
+        : DEFAULT_MAX_TELEMETRY_BYTES;
+    const maxFieldLength =
+      typeof rule.maxFieldLength === 'number' && rule.maxFieldLength > 0
+        ? rule.maxFieldLength
+        : DEFAULT_MAX_FIELD_LENGTH;
+    const requireCookieless = rule.requireCookieless !== false;
+    const allowEmptyBody = rule.allowEmptyBody === true;
+
+    return {
+      origin,
+      pathname,
+      methods,
+      allowedFields,
+      allowedQueryKeys,
+      maxBytes,
+      maxFieldLength,
+      requireCookieless,
+      allowEmptyBody,
+    };
+  });
+}
+
+/**
+ * Validate a telemetry payload against a flat-schema rule.
+ */
+export function validateTelemetryPayload(bodyBuffer, rule) {
+  const bodyBytes = bodyBuffer ? bodyBuffer.byteLength : 0;
+  if (bodyBytes > rule.maxBytes) {
+    return {
+      ok: false,
+      code: 'telemetry-oversized',
+      reason: `Payload ${bodyBytes} B exceeds telemetry limit ${rule.maxBytes} B`,
+    };
+  }
+
+  if (bodyBytes === 0) {
+    if (rule.allowEmptyBody) return { ok: true };
+    return {
+      ok: false,
+      code: 'telemetry-schema-violation',
+      reason: 'Telemetry body is empty (expected flat JSON object)',
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(bodyBuffer.toString('utf8'));
+  } catch {
+    return {
+      ok: false,
+      code: 'telemetry-schema-violation',
+      reason: 'Telemetry body is not valid JSON',
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      code: 'telemetry-schema-violation',
+      reason: 'Telemetry payload must be a flat JSON object',
+    };
+  }
+
+  for (const [key, value] of Object.entries(parsed)) {
+    if (rule.allowedFields && !rule.allowedFields.has(key)) {
+      return {
+        ok: false,
+        code: 'telemetry-schema-violation',
+        reason: `Disallowed telemetry field "${key}"`,
+      };
+    }
+    const t = typeof value;
+    if (value !== null && t !== 'string' && t !== 'number' && t !== 'boolean') {
+      return {
+        ok: false,
+        code: 'telemetry-schema-violation',
+        reason: `Telemetry field "${key}" must be a primitive (nested objects/arrays are disallowed)`,
+      };
+    }
+    if (t === 'string' && value.length > rule.maxFieldLength) {
+      return {
+        ok: false,
+        code: 'telemetry-schema-violation',
+        reason: `Telemetry field "${key}" exceeds max string length (${value.length} > ${rule.maxFieldLength})`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+function readSyncRequestHeaders(req) {
+  if (typeof req.headers === 'function') {
+    try {
+      const h = req.headers();
+      if (h && typeof h === 'object') return { ok: true, present: true, headers: h };
+      return { ok: false, present: true, headers: {}, error: 'headers() returned non-object' };
+    } catch (err) {
+      return {
+        ok: false,
+        present: true,
+        headers: {},
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  if (req.headers != null && typeof req.headers === 'object') {
+    return { ok: true, present: true, headers: req.headers };
+  }
+  return { ok: true, present: false, headers: {} };
+}
+
+function normalizeWsLookupUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const proto =
+      parsed.protocol === 'wss:'
+        ? 'https:'
+        : parsed.protocol === 'ws:'
+          ? 'http:'
+          : parsed.protocol;
+    return `${proto}//${parsed.host}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return String(rawUrl || '');
+  }
+}
+
+function isWebSocketUpgradeHeaders(headersObj) {
+  if (!headersObj || typeof headersObj !== 'object') return false;
+  for (const [k, v] of Object.entries(headersObj)) {
+    const lower = k.toLowerCase();
+    if (lower === 'sec-websocket-key') return true;
+    if (lower === 'upgrade' && String(v || '').toLowerCase().includes('websocket')) return true;
+  }
+  return false;
+}
+
+function safeRequestBodyBuffer(req) {
+  try {
+    if (typeof req.postDataBuffer === 'function') {
+      const buf = req.postDataBuffer();
+      if (buf) return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    }
+    if (typeof req.postData === 'function') {
+      const text = req.postData();
+      if (typeof text === 'string' && text.length > 0) {
+        return Buffer.from(text, 'utf8');
+      }
+    }
+  } catch {
+    // ignore inaccessible body
+  }
+  return null;
+}
+
+function getLivePageOrigin(page) {
+  try {
+    const currentUrl = typeof page?.url === 'function' ? page.url() : '';
+    if (!currentUrl) return null;
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // ignore about:blank or invalid page URL
+  }
+  return null;
+}
+
+/**
+ * Create a Playwright zero-upload & zero-secret-leak guard attached to `page`.
+ *
+ * Inspects:
+ * - ALL HTTP methods (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, etc.)
+ * - WebSocket handshakes and every outbound `framesent` payload
+ * - Destination origins (same-origin + explicitly allowlisted telemetry rules only)
+ * - Exact `(origin, pathname, allowedFields)` flat-schema cookieless telemetry rules
+ * - Synthetic secret markers across URL path/query, headers, bodies, and WS frames
+ *   across success, error, and cancellation phases.
+ */
+export function createZeroUploadGuard(page, options = {}) {
+  if (!page || typeof page.on !== 'function') {
+    throw new Error('createZeroUploadGuard requires a Playwright Page (or EventEmitter-compatible object)');
+  }
+
+  const explicitSameOrigins = new Set(
+    (Array.isArray(options.allowedOrigins) ? options.allowedOrigins : []).map(normalizeOrigin)
+  );
+  if (typeof options.origin === 'string' && options.origin.trim()) {
+    explicitSameOrigins.add(normalizeOrigin(options.origin));
+  }
+  const allowPageOrigin = options.allowPageOrigin !== false;
+
+  const telemetryRules = normalizeTelemetryRules(options.allowedTelemetry || []);
+  const allowedWebSocketOrigins = new Set(
+    (Array.isArray(options.allowedWebSocketOrigins) ? options.allowedWebSocketOrigins : []).map(
+      normalizeOrigin
+    )
+  );
+  const compiledMarkers = normalizeMarkers(options.markers || []);
+  const maxGetQueryBytes =
+    typeof options.maxGetQueryBytes === 'number' && options.maxGetQueryBytes > 0
+      ? options.maxGetQueryBytes
+      : DEFAULT_MAX_GET_QUERY_BYTES;
+
+  const violations = [];
+  const events = [];
+  const incompleteCoverage = [];
+  const wsCleanupFns = [];
+  const wsPageCleanupFns = [];
+  const pendingHeaderChecks = new Set();
+  const seenRequests = new WeakSet();
+  const seenFailedRequests = new WeakSet();
+  const seenWebSockets = new WeakSet();
+  const attachedWsPages = new WeakSet();
+  const wsHandshakeQueueByUrl = new Map();
+  const cdpWsUrlByRequestId = new Map();
+  const unobservedWsQueueByUrl = new Map();
+  let observedWsCount = 0;
+  let inspectedWsHandshakeCount = 0;
+  let resetGeneration = 0;
+  let currentPhase = typeof options.initialPhase === 'string' ? options.initialPhase : 'default';
+
+  const recordIncompleteCoverage = (generation, reason) => {
+    if (generation !== resetGeneration) return;
+    incompleteCoverage.push(reason);
+  };
+
+  const getAllIncompleteCoverage = () => {
+    const unobservedEntries = [];
+    for (const queue of unobservedWsQueueByUrl.values()) {
+      for (const entry of queue) {
+        if (entry.generation === resetGeneration) {
+          unobservedEntries.push(
+            `WebSocket handshake headers were not observable for ${entry.wsUrl}`
+          );
+        }
+      }
+    }
+    if (
+      observedWsCount > 0 &&
+      inspectedWsHandshakeCount < observedWsCount &&
+      unobservedEntries.length === 0
+    ) {
+      unobservedEntries.push(
+        `WebSocket handshake headers inspected for only ${inspectedWsHandshakeCount}/${observedWsCount} connection(s)`
+      );
+    }
+    return [...incompleteCoverage, ...unobservedEntries];
+  };
+
+  const getEffectiveSameOrigins = () => {
+    const origins = new Set(explicitSameOrigins);
+    if (allowPageOrigin) {
+      const liveOrigin = getLivePageOrigin(page);
+      if (liveOrigin) origins.add(liveOrigin);
+    }
+    return origins;
+  };
+
+  const findTelemetryRule = (origin, pathname) => {
+    for (const rule of telemetryRules) {
+      if (rule.origin === origin && rule.pathname === pathname) {
+        return rule;
+      }
+    }
+    return null;
+  };
+
+  const recordViolation = (violation) => {
+    violations.push({
+      phase: currentPhase,
+      timestamp: new Date().toISOString(),
+      ...violation,
+    });
+  };
+
+  const inspectHeadersForViolations = (headersObj, ctx) => {
+    if (ctx.generation !== resetGeneration || !headersObj || typeof headersObj !== 'object') {
+      return;
+    }
+
+    for (const [headerName, headerValue] of Object.entries(headersObj)) {
+      const lowerName = headerName.toLowerCase();
+
+      if (compiledMarkers.length > 0) {
+        const headerHits = findMarkerHits(`${headerName}: ${String(headerValue ?? '')}`, compiledMarkers);
+        for (const hit of headerHits) {
+          const dedupeKey = `${lowerName}:${hit.marker}:${hit.encoding}`;
+          if (!ctx.seenMarkerKeys.has(dedupeKey)) {
+            ctx.seenMarkerKeys.add(dedupeKey);
+            recordViolation({
+              phase: ctx.phase,
+              type: 'secret-marker-leak',
+              surface: `header:${lowerName}`,
+              method: ctx.method,
+              url: ctx.url,
+              origin: ctx.origin,
+              pathname: ctx.pathname,
+              marker: hit.marker,
+              encoding: hit.encoding,
+              bodyBytes: ctx.bodyBytes,
+            });
+          }
+        }
+      }
+
+      if (ctx.checkCookielessTelemetry && SENSITIVE_TELEMETRY_HEADERS.has(lowerName)) {
+        if (!ctx.seenSensitiveHeaders.has(lowerName)) {
+          ctx.seenSensitiveHeaders.add(lowerName);
+          recordViolation({
+            phase: ctx.phase,
+            type: 'telemetry-cookie-leak',
+            method: ctx.method,
+            url: ctx.url,
+            origin: ctx.origin,
+            pathname: ctx.pathname,
+            header: lowerName,
+            bodyBytes: ctx.bodyBytes,
+            reason: `Cookieless telemetry route sent forbidden header "${lowerName}"`,
+          });
+        }
+      }
+    }
+  };
+
+  const flush = async () => {
+    while (pendingHeaderChecks.size > 0) {
+      await Promise.allSettled([...pendingHeaderChecks]);
+    }
+  };
+
+  const onRequest = (req) => {
+    if (req && typeof req === 'object') {
+      if (seenRequests.has(req)) return;
+      seenRequests.add(req);
+    }
+    const method = String(req.method?.() || 'GET').toUpperCase();
+    const url = String(req.url?.() || '');
+    if (!url) return;
+
+    const requestPhase = currentPhase;
+    const requestGeneration = resetGeneration;
+
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      recordViolation({
+        phase: requestPhase,
+        type: 'invalid-url',
+        method,
+        url,
+        reason: 'Could not parse outbound request URL',
+      });
+      return;
+    }
+
+    if (IGNORED_PROTOCOLS.has(parsed.protocol)) return;
+
+    const syncHeadersRes = readSyncRequestHeaders(req);
+    const syncHeaders = syncHeadersRes.headers;
+    const hasAsyncHeaders = typeof req.allHeaders === 'function';
+    if (!syncHeadersRes.present && !hasAsyncHeaders) {
+      recordIncompleteCoverage(
+        requestGeneration,
+        `request-allHeaders-unavailable: neither headers() nor allHeaders() exposed for ${method} ${url}`
+      );
+    } else {
+      if (!syncHeadersRes.ok) {
+        recordIncompleteCoverage(
+          requestGeneration,
+          `headers() unavailable for ${method} ${url}: ${syncHeadersRes.error}`
+        );
+      }
+      if (!hasAsyncHeaders) {
+        recordIncompleteCoverage(
+          requestGeneration,
+          `request-allHeaders-unavailable: sync headers() only (allHeaders() missing) for ${method} ${url}`
+        );
+      }
+    }
+    const bodyBuffer = safeRequestBodyBuffer(req);
+    const bodyBytes = bodyBuffer ? bodyBuffer.byteLength : 0;
+
+    events.push({
+      kind: 'http',
+      phase: requestPhase,
+      method,
+      url,
+      origin: parsed.origin,
+      pathname: parsed.pathname,
+      bodyBytes,
+    });
+
+    const sameOrigins = getEffectiveSameOrigins();
+    const isSameOrigin = sameOrigins.has(parsed.origin);
+    const matchedTelemetry = findTelemetryRule(parsed.origin, parsed.pathname);
+    const checkCookielessTelemetry = Boolean(
+      matchedTelemetry && matchedTelemetry.methods.has(method) && matchedTelemetry.requireCookieless
+    );
+
+    const headerCtx = {
+      phase: requestPhase,
+      generation: requestGeneration,
+      method,
+      url,
+      origin: parsed.origin,
+      pathname: parsed.pathname,
+      bodyBytes,
+      checkCookielessTelemetry,
+      seenMarkerKeys: new Set(),
+      seenSensitiveHeaders: new Set(),
+    };
+
+    // 1. Scan ALL outbound surfaces on EVERY method (including GET and HEAD) for synthetic markers
+    if (compiledMarkers.length > 0) {
+      const urlHits = findMarkerHits(url, compiledMarkers);
+      for (const hit of urlHits) {
+        recordViolation({
+          phase: requestPhase,
+          type: 'secret-marker-leak',
+          surface: parsed.search ? 'url-query' : 'url-path',
+          method,
+          url,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+          marker: hit.marker,
+          encoding: hit.encoding,
+          bodyBytes,
+        });
+      }
+    }
+
+    // Inspect synchronous headers immediately, AND asynchronously inspect Playwright `req.allHeaders()`
+    // (which includes Cookie & Authorization headers omitted from `req.headers()`).
+    // Never silently swallow `allHeaders()` failures — record in `incompleteCoverage` so audit fails closed.
+    inspectHeadersForViolations(syncHeaders, headerCtx);
+    if (typeof req.allHeaders === 'function') {
+      let headersPromise;
+      try {
+        headersPromise = Promise.resolve(req.allHeaders());
+      } catch (err) {
+        headersPromise = Promise.reject(err);
+      }
+      const pending = headersPromise
+        .then((allHeaders) => {
+          if (allHeaders && typeof allHeaders === 'object') {
+            inspectHeadersForViolations(allHeaders, headerCtx);
+            if (isWebSocketUpgradeHeaders(allHeaders)) {
+              enqueueWsHandshake(normalizeWsLookupUrl(url), allHeaders, 'http-upgrade', requestGeneration);
+            }
+          } else {
+            recordIncompleteCoverage(
+              requestGeneration,
+              `allHeaders() returned non-object for ${method} ${url}`
+            );
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          recordIncompleteCoverage(
+            requestGeneration,
+            `allHeaders() unavailable for ${method} ${url}: ${msg}`
+          );
+        })
+        .finally(() => {
+          pendingHeaderChecks.delete(pending);
+        });
+      pendingHeaderChecks.add(pending);
+    }
+
+    if (compiledMarkers.length > 0 && bodyBuffer && bodyBytes > 0) {
+      const bodyHits = findMarkerHits(bodyBuffer, compiledMarkers);
+      for (const hit of bodyHits) {
+        recordViolation({
+          phase: requestPhase,
+          type: 'secret-marker-leak',
+          surface: 'request-body',
+          method,
+          url,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+          marker: hit.marker,
+          encoding: hit.encoding,
+          bodyBytes,
+        });
+      }
+    }
+
+    // Enforce query-string size cap BEFORE any telemetry allowlist early return
+    const queryBytes = Buffer.byteLength(parsed.search || '', 'utf8');
+    if (queryBytes > maxGetQueryBytes) {
+      recordViolation({
+        phase: requestPhase,
+        type: 'oversized-query',
+        method,
+        url,
+        origin: parsed.origin,
+        pathname: parsed.pathname,
+        queryBytes,
+        bodyBytes,
+        reason: `Query string (${queryBytes} B) exceeds maxGetQueryBytes (${maxGetQueryBytes} B)`,
+      });
+    }
+
+    // 2. Enforce destination origin + exact (origin, pathname, flat-schema) telemetry rules
+    if (!isSameOrigin && !matchedTelemetry) {
+      recordViolation({
+        phase: requestPhase,
+        type: 'unauthorized-origin',
+        method,
+        url,
+        origin: parsed.origin,
+        pathname: parsed.pathname,
+        bodyBytes,
+        reason: `Origin "${parsed.origin}" is neither same-origin nor an explicitly allowlisted telemetry origin+route`,
+      });
+      return;
+    }
+
+    if (matchedTelemetry) {
+      if (!matchedTelemetry.methods.has(method)) {
+        recordViolation({
+          phase: requestPhase,
+          type: 'telemetry-method-violation',
+          method,
+          url,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+          bodyBytes,
+          reason: `Method ${method} is not allowlisted for telemetry route ${matchedTelemetry.origin}${matchedTelemetry.pathname}`,
+        });
+        return;
+      }
+
+      // Require explicit allowlisted query keys whenever query parameters are present on telemetry URLs
+      if (parsed.search && parsed.search.length > 1) {
+        if (!matchedTelemetry.allowedQueryKeys || matchedTelemetry.allowedQueryKeys.size === 0) {
+          recordViolation({
+            phase: requestPhase,
+            type: 'telemetry-query-violation',
+            method,
+            url,
+            origin: parsed.origin,
+            pathname: parsed.pathname,
+            queryBytes,
+            bodyBytes,
+            reason: `Query parameters are disallowed on telemetry route ${matchedTelemetry.origin}${matchedTelemetry.pathname} without explicit allowedQueryKeys`,
+          });
+        } else {
+          for (const [qKey, qVal] of parsed.searchParams.entries()) {
+            if (!matchedTelemetry.allowedQueryKeys.has(qKey)) {
+              recordViolation({
+                phase: requestPhase,
+                type: 'telemetry-query-violation',
+                method,
+                url,
+                origin: parsed.origin,
+                pathname: parsed.pathname,
+                queryBytes,
+                bodyBytes,
+                reason: `Disallowed telemetry query key "${qKey}"`,
+              });
+              break;
+            }
+            if (qVal.length > matchedTelemetry.maxFieldLength) {
+              recordViolation({
+                phase: requestPhase,
+                type: 'telemetry-query-violation',
+                method,
+                url,
+                origin: parsed.origin,
+                pathname: parsed.pathname,
+                queryBytes,
+                bodyBytes,
+                reason: `Telemetry query parameter "${qKey}" exceeds max length (${qVal.length} > ${matchedTelemetry.maxFieldLength})`,
+              });
+              break;
+            }
+          }
+        }
+      }
+
+      if (READ_ONLY_METHODS.has(method)) {
+        if (bodyBytes > 0) {
+          recordViolation({
+            phase: requestPhase,
+            type: 'unauthorized-upload',
+            method,
+            url,
+            origin: parsed.origin,
+            pathname: parsed.pathname,
+            bodyBytes,
+            reason: `${method} telemetry request unexpectedly carried a ${bodyBytes} B body`,
+          });
+        }
+      } else {
+        const check = validateTelemetryPayload(bodyBuffer, matchedTelemetry);
+        if (!check.ok) {
+          recordViolation({
+            phase: requestPhase,
+            type: check.code,
+            method,
+            url,
+            origin: parsed.origin,
+            pathname: parsed.pathname,
+            bodyBytes,
+            reason: check.reason,
+          });
+        }
+      }
+      return;
+    }
+
+    // Same-origin non-telemetry request
+    if (READ_ONLY_METHODS.has(method)) {
+      if (bodyBytes > 0) {
+        recordViolation({
+          phase: requestPhase,
+          type: 'unauthorized-upload',
+          method,
+          url,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+          bodyBytes,
+          reason: `${method} request unexpectedly carried a ${bodyBytes} B body`,
+        });
+      }
+      return;
+    }
+
+    // Any non-GET/HEAD/OPTIONS request without an explicit telemetry rule is an unauthorized upload
+    recordViolation({
+      type: 'unauthorized-upload',
+      method,
+      url,
+      origin: parsed.origin,
+      pathname: parsed.pathname,
+      bodyBytes,
+      reason: `Disallowed ${method} request to ${parsed.origin}${parsed.pathname}`,
+    });
+  };
+
+  const onRequestFailed = (req) => {
+    if (req && typeof req === 'object') {
+      if (seenFailedRequests.has(req)) return;
+      seenFailedRequests.add(req);
+    }
+    const method = String(req.method?.() || 'GET').toUpperCase();
+    const url = String(req.url?.() || '');
+    const failureText = req.failure?.()?.errorText || 'failed';
+    events.push({
+      kind: 'http-failed',
+      phase: currentPhase,
+      method,
+      url,
+      failureText,
+    });
+  };
+
+  const inspectWsHandshakeHeaders = (headersObj, wsCtx) => {
+    if (wsCtx.generation !== resetGeneration || !headersObj || typeof headersObj !== 'object') {
+      return;
+    }
+    if (compiledMarkers.length === 0) return;
+    for (const [headerName, headerValue] of Object.entries(headersObj)) {
+      const lowerName = headerName.toLowerCase();
+      const hits = findMarkerHits(`${headerName}: ${String(headerValue ?? '')}`, compiledMarkers);
+      for (const hit of hits) {
+        const dedupeKey = `${lowerName}:${hit.marker}:${hit.encoding}`;
+        if (!wsCtx.seenMarkerKeys.has(dedupeKey)) {
+          wsCtx.seenMarkerKeys.add(dedupeKey);
+          recordViolation({
+            phase: wsCtx.phase,
+            type: 'websocket-marker-leak',
+            surface: `websocket-handshake-header:${lowerName}`,
+            url: wsCtx.wsUrl,
+            origin: wsCtx.wsOrigin,
+            pathname: wsCtx.wsPathname,
+            marker: hit.marker,
+            encoding: hit.encoding,
+          });
+        }
+      }
+    }
+  };
+
+  const enqueueWsHandshake = (lookupKey, headers, source, generation) => {
+    if (!lookupKey || generation !== resetGeneration) return;
+    const waitingQueue = unobservedWsQueueByUrl.get(lookupKey);
+    while (waitingQueue && waitingQueue.length > 0) {
+      const conn = waitingQueue.shift();
+      if (waitingQueue.length === 0) unobservedWsQueueByUrl.delete(lookupKey);
+      if (conn.generation === resetGeneration) {
+        if (source !== 'cdp') {
+          inspectWsHandshakeHeaders(headers, conn);
+        }
+        inspectedWsHandshakeCount += 1;
+        return;
+      }
+    }
+    let queue = wsHandshakeQueueByUrl.get(lookupKey);
+    if (!queue) {
+      queue = [];
+      wsHandshakeQueueByUrl.set(lookupKey, queue);
+    }
+    queue.push({ headers, source, generation });
+  };
+
+  const consumeWsHandshake = (lookupKey, generation) => {
+    const queue = wsHandshakeQueueByUrl.get(lookupKey);
+    if (!queue) return null;
+    while (queue.length > 0) {
+      const record = queue.shift();
+      if (queue.length === 0) wsHandshakeQueueByUrl.delete(lookupKey);
+      if (record.generation === generation) {
+        return record;
+      }
+    }
+    return null;
+  };
+
+  const onWebSocket = (ws) => {
+    if (ws && typeof ws === 'object') {
+      if (seenWebSockets.has(ws)) return;
+      seenWebSockets.add(ws);
+    }
+
+    const wsPhase = currentPhase;
+    const wsGeneration = resetGeneration;
+    const wsUrl = String(ws.url?.() || '');
+    let wsOrigin = '';
+    let wsPathname = '';
+    try {
+      const parsed = new URL(wsUrl);
+      wsOrigin = normalizeOrigin(parsed.origin);
+      wsPathname = parsed.pathname;
+    } catch {
+      recordViolation({
+        phase: wsPhase,
+        type: 'invalid-websocket-url',
+        url: wsUrl,
+        reason: 'Could not parse WebSocket URL',
+      });
+      return;
+    }
+
+    observedWsCount += 1;
+
+    events.push({
+      kind: 'websocket-open',
+      phase: wsPhase,
+      url: wsUrl,
+      origin: wsOrigin,
+      pathname: wsPathname,
+    });
+
+    const isAllowedWsOrigin = allowedWebSocketOrigins.has(wsOrigin);
+    if (!isAllowedWsOrigin) {
+      recordViolation({
+        phase: wsPhase,
+        type: 'unauthorized-websocket-origin',
+        url: wsUrl,
+        origin: wsOrigin,
+        pathname: wsPathname,
+        reason: `WebSocket origin "${wsOrigin}" is not in allowedWebSocketOrigins`,
+      });
+    }
+
+    if (compiledMarkers.length > 0) {
+      const urlHits = findMarkerHits(wsUrl, compiledMarkers);
+      for (const hit of urlHits) {
+        recordViolation({
+          phase: wsPhase,
+          type: 'websocket-marker-leak',
+          surface: 'websocket-url',
+          url: wsUrl,
+          origin: wsOrigin,
+          pathname: wsPathname,
+          marker: hit.marker,
+          encoding: hit.encoding,
+        });
+      }
+    }
+
+    // Inspect WebSocket handshake headers per connection using either direct ws/request headers
+    // or a single fresh FIFO handshake record from HTTP Upgrade / CDP.
+    // Never reuse a cached URL handshake across reconnects or concurrent sockets.
+    const wsLookupKey = normalizeWsLookupUrl(wsUrl);
+    const wsReq = typeof ws.request === 'function' ? ws.request() : null;
+    const headerSource = wsReq && typeof wsReq === 'object' ? wsReq : ws;
+    const hasSyncWsHeaders =
+      typeof headerSource.headers === 'function' ||
+      (headerSource.headers && typeof headerSource.headers === 'object');
+    const hasAsyncWsHeaders = typeof headerSource.allHeaders === 'function';
+    const wsCtx = {
+      phase: wsPhase,
+      generation: wsGeneration,
+      wsUrl,
+      wsOrigin,
+      wsPathname,
+      seenMarkerKeys: new Set(),
+    };
+
+    if (hasSyncWsHeaders || hasAsyncWsHeaders) {
+      // Consume one matching queued CDP/HTTP upgrade handshake record for this connection
+      // so a subsequent reconnect to the same URL can never inherit this socket's record.
+      consumeWsHandshake(wsLookupKey, wsGeneration);
+      let observedCleanly = true;
+
+      if (hasSyncWsHeaders) {
+        const syncRes = readSyncRequestHeaders(headerSource);
+        if (syncRes.ok) {
+          inspectWsHandshakeHeaders(syncRes.headers, wsCtx);
+        } else {
+          observedCleanly = false;
+          recordIncompleteCoverage(
+            wsGeneration,
+            `WebSocket handshake headers() unavailable for ${wsUrl}: ${syncRes.error}`
+          );
+        }
+      }
+
+      if (hasAsyncWsHeaders) {
+        let wsHeadersPromise;
+        try {
+          wsHeadersPromise = Promise.resolve(headerSource.allHeaders());
+        } catch (err) {
+          wsHeadersPromise = Promise.reject(err);
+        }
+        const pending = wsHeadersPromise
+          .then((allHeaders) => {
+            if (allHeaders && typeof allHeaders === 'object') {
+              inspectWsHandshakeHeaders(allHeaders, wsCtx);
+              if (wsGeneration === resetGeneration) {
+                inspectedWsHandshakeCount += 1;
+              }
+            } else {
+              recordIncompleteCoverage(
+                wsGeneration,
+                `WebSocket handshake allHeaders() returned non-object for ${wsUrl}`
+              );
+            }
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            recordIncompleteCoverage(
+              wsGeneration,
+              `WebSocket handshake allHeaders() unavailable for ${wsUrl}: ${msg}`
+            );
+          })
+          .finally(() => {
+            pendingHeaderChecks.delete(pending);
+          });
+        pendingHeaderChecks.add(pending);
+      } else if (observedCleanly) {
+        inspectedWsHandshakeCount += 1;
+      }
+    } else {
+      const freshHandshake = consumeWsHandshake(wsLookupKey, wsGeneration);
+      if (freshHandshake) {
+        // CDP handshakes were already scanned on arrival; scan HTTP Upgrade or un-scanned records cleanly.
+        if (freshHandshake.source !== 'cdp') {
+          inspectWsHandshakeHeaders(freshHandshake.headers, wsCtx);
+        }
+        inspectedWsHandshakeCount += 1;
+      } else {
+        let waitingQueue = unobservedWsQueueByUrl.get(wsLookupKey);
+        if (!waitingQueue) {
+          waitingQueue = [];
+          unobservedWsQueueByUrl.set(wsLookupKey, waitingQueue);
+        }
+        waitingQueue.push(wsCtx);
+      }
+    }
+
+    const onFrameSent = (frame) => {
+      const payload = frame && typeof frame === 'object' ? frame.payload : frame;
+      const payloadBytes = Buffer.isBuffer(payload)
+        ? payload.byteLength
+        : typeof payload === 'string'
+          ? Buffer.byteLength(payload, 'utf8')
+          : 0;
+
+      events.push({
+        kind: 'websocket-framesent',
+        phase: currentPhase,
+        url: wsUrl,
+        origin: wsOrigin,
+        payloadBytes,
+      });
+
+      if (compiledMarkers.length > 0 && payload != null) {
+        const frameHits = findMarkerHits(payload, compiledMarkers);
+        for (const hit of frameHits) {
+          recordViolation({
+            type: 'websocket-marker-leak',
+            surface: 'websocket-framesent',
+            url: wsUrl,
+            origin: wsOrigin,
+            pathname: wsPathname,
+            marker: hit.marker,
+            encoding: hit.encoding,
+            payloadBytes,
+          });
+        }
+      }
+
+      if (!isAllowedWsOrigin) {
+        recordViolation({
+          type: 'unauthorized-websocket-frame',
+          url: wsUrl,
+          origin: wsOrigin,
+          pathname: wsPathname,
+          payloadBytes,
+          reason: `Sent ${payloadBytes} B WebSocket frame to unapproved origin "${wsOrigin}"`,
+        });
+      }
+    };
+
+    if (typeof ws.on === 'function') {
+      ws.on('framesent', onFrameSent);
+      wsCleanupFns.push(() => {
+        if (typeof ws.off === 'function') ws.off('framesent', onFrameSent);
+        else if (typeof ws.removeListener === 'function') ws.removeListener('framesent', onFrameSent);
+      });
+    }
+  };
+
+  const attachPageWebSocket = (targetPage) => {
+    if (!targetPage || typeof targetPage.on !== 'function' || attachedWsPages.has(targetPage)) {
+      return;
+    }
+    attachedWsPages.add(targetPage);
+    targetPage.on('websocket', onWebSocket);
+    wsPageCleanupFns.push(() => {
+      const targetOff =
+        typeof targetPage.off === 'function'
+          ? targetPage.off.bind(targetPage)
+          : targetPage.removeListener?.bind(targetPage);
+      if (targetOff) {
+        targetOff('websocket', onWebSocket);
+      }
+    });
+
+    // Best-effort CDP WebSocket handshake hook when BrowserContext supports Chromium CDP sessions
+    if (browserContext && typeof browserContext.newCDPSession === 'function') {
+      Promise.resolve()
+        .then(() => browserContext.newCDPSession(targetPage))
+        .then(async (cdp) => {
+          if (!cdp || typeof cdp.send !== 'function' || typeof cdp.on !== 'function') return;
+          await cdp.send('Network.enable');
+          const onWsCreated = (params) => {
+            if (params?.requestId && typeof params.url === 'string') {
+              cdpWsUrlByRequestId.set(params.requestId, params.url);
+            }
+          };
+          const onWsHandshake = (params) => {
+            const reqId = params?.requestId;
+            const headers = params?.request?.headers;
+            const wsUrl = (reqId && cdpWsUrlByRequestId.get(reqId)) || params?.request?.url || '';
+            if (!headers || typeof headers !== 'object') return;
+            const lookupKey = wsUrl ? normalizeWsLookupUrl(wsUrl) : '';
+            const cdpGeneration = resetGeneration;
+            let wsOrigin = '';
+            let wsPathname = '';
+            try {
+              if (wsUrl) {
+                const p = new URL(wsUrl);
+                wsOrigin = normalizeOrigin(p.origin);
+                wsPathname = p.pathname;
+              }
+            } catch {
+              // ignore unparseable URL in CDP event
+            }
+            inspectWsHandshakeHeaders(headers, {
+              phase: currentPhase,
+              generation: cdpGeneration,
+              wsUrl,
+              wsOrigin,
+              wsPathname,
+              seenMarkerKeys: new Set(),
+            });
+            if (lookupKey) {
+              enqueueWsHandshake(lookupKey, headers, 'cdp', cdpGeneration);
+            }
+          };
+          cdp.on('Network.webSocketCreated', onWsCreated);
+          cdp.on('Network.webSocketWillSendHandshakeRequest', onWsHandshake);
+          wsPageCleanupFns.push(() => {
+            try {
+              const cdpOff =
+                typeof cdp.off === 'function' ? cdp.off.bind(cdp) : cdp.removeListener?.bind(cdp);
+              if (cdpOff) {
+                cdpOff('Network.webSocketCreated', onWsCreated);
+                cdpOff('Network.webSocketWillSendHandshakeRequest', onWsHandshake);
+              }
+              if (typeof cdp.detach === 'function') {
+                Promise.resolve(cdp.detach()).catch(() => {});
+              }
+            } catch {
+              // ignore cleanup errors
+            }
+          });
+        })
+        .catch(() => {
+          // Non-fatal on non-Chromium browsers or mocks without CDP support
+        });
+    }
+  };
+
+  const onContextPage = (childPage) => {
+    attachPageWebSocket(childPage);
+  };
+
+  let browserContext = null;
+  if (typeof page.context === 'function') {
+    try {
+      const ctx = page.context();
+      if (ctx && typeof ctx.on === 'function') {
+        browserContext = ctx;
+      }
+    } catch {
+      // ignore if page has no active BrowserContext
+    }
+  }
+
+  page.on('request', onRequest);
+  page.on('requestfailed', onRequestFailed);
+  attachPageWebSocket(page);
+  if (browserContext) {
+    browserContext.on('request', onRequest);
+    browserContext.on('requestfailed', onRequestFailed);
+    browserContext.on('page', onContextPage);
+    if (typeof browserContext.pages === 'function') {
+      try {
+        for (const existingPage of browserContext.pages()) {
+          attachPageWebSocket(existingPage);
+        }
+      } catch {
+        // ignore if context.pages() is unavailable
+      }
+    }
+  }
+
+  const detach = () => {
+    const off = typeof page.off === 'function' ? page.off.bind(page) : page.removeListener?.bind(page);
+    if (off) {
+      off('request', onRequest);
+      off('requestfailed', onRequestFailed);
+    }
+    if (browserContext) {
+      const ctxOff =
+        typeof browserContext.off === 'function'
+          ? browserContext.off.bind(browserContext)
+          : browserContext.removeListener?.bind(browserContext);
+      if (ctxOff) {
+        ctxOff('request', onRequest);
+        ctxOff('requestfailed', onRequestFailed);
+        ctxOff('page', onContextPage);
+      }
+    }
+    while (wsPageCleanupFns.length > 0) {
+      const fn = wsPageCleanupFns.pop();
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+    while (wsCleanupFns.length > 0) {
+      const fn = wsCleanupFns.pop();
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const assertZeroUploads = () => {
+    if (violations.length > 0) {
+      throw new Error(`Zero-upload privacy violation(s): ${JSON.stringify(violations, null, 2)}`);
+    }
+    if (pendingHeaderChecks.size > 0) {
+      throw new Error(
+        `Zero-upload privacy audit inconclusive: ${pendingHeaderChecks.size} pending async header check(s) have not been flushed. Call await guard.flush() or await guard.assertZeroUploadsAsync() first.`
+      );
+    }
+    const allIncomplete = getAllIncompleteCoverage();
+    if (allIncomplete.length > 0) {
+      throw new Error(
+        `Zero-upload privacy audit inconclusive (incomplete coverage): ${JSON.stringify(allIncomplete, null, 2)}`
+      );
+    }
+  };
+
+  return {
+    setPhase: (phase) => {
+      currentPhase = String(phase || 'default');
+    },
+    getPhase: () => currentPhase,
+    withPhase: async (phase, fn) => {
+      const prev = currentPhase;
+      currentPhase = String(phase || 'default');
+      try {
+        const result = await fn();
+        await flush();
+        return result;
+      } finally {
+        currentPhase = prev;
+      }
+    },
+    flush,
+    getViolations: () => [...violations],
+    getIncompleteCoverage: () => getAllIncompleteCoverage(),
+    getEvents: () => [...events],
+    getSummary: () => {
+      const allIncomplete = getAllIncompleteCoverage();
+      const allWsInspected = observedWsCount === 0 || inspectedWsHandshakeCount >= observedWsCount;
+      const coverageComplete =
+        allIncomplete.length === 0 && pendingHeaderChecks.size === 0 && allWsInspected;
+      const wsHandshakeHeadersChecked =
+        observedWsCount > 0 && inspectedWsHandshakeCount === observedWsCount;
+      return {
+        ok: violations.length === 0 && coverageComplete,
+        coverageComplete,
+        pendingChecks: pendingHeaderChecks.size,
+        incompleteCoverage: allIncomplete,
+        wsHandshakeHeadersChecked,
+        observedWsCount,
+        inspectedWsHandshakeCount,
+        violationCount: violations.length,
+        eventCount: events.length,
+        phasesObserved: [...new Set(events.map((e) => e.phase))],
+        violations: [...violations],
+      };
+    },
+    reset: () => {
+      resetGeneration += 1;
+      violations.length = 0;
+      incompleteCoverage.length = 0;
+      unobservedWsQueueByUrl.clear();
+      wsHandshakeQueueByUrl.clear();
+      cdpWsUrlByRequestId.clear();
+      events.length = 0;
+      observedWsCount = 0;
+      inspectedWsHandshakeCount = 0;
+    },
+    detach,
+    assertZeroUploads,
+    assertZeroUploadsAsync: async () => {
+      await flush();
+      assertZeroUploads();
+    },
+  };
+}
