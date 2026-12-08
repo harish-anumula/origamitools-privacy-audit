@@ -7,9 +7,53 @@
 const IGNORED_PROTOCOLS = new Set(['blob:', 'data:', 'about:', 'javascript:']);
 const READ_ONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const SENSITIVE_TELEMETRY_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
+const STANDARD_REQUEST_HEADERS = new Set([
+  ':authority',
+  ':method',
+  ':path',
+  ':scheme',
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'connection',
+  'content-length',
+  'content-type',
+  'cookie',
+  'dnt',
+  'host',
+  'if-modified-since',
+  'if-none-match',
+  'origin',
+  'pragma',
+  'priority',
+  'range',
+  'referer',
+  'sec-ch-ua',
+  'sec-ch-ua-mobile',
+  'sec-ch-ua-platform',
+  'sec-fetch-dest',
+  'sec-fetch-mode',
+  'sec-fetch-site',
+  'sec-fetch-user',
+  'sec-websocket-extensions',
+  'sec-websocket-key',
+  'sec-websocket-protocol',
+  'sec-websocket-version',
+  'upgrade',
+  'upgrade-insecure-requests',
+  'user-agent',
+]);
 const DEFAULT_MAX_TELEMETRY_BYTES = 4096;
 const DEFAULT_MAX_FIELD_LENGTH = 256;
 const DEFAULT_MAX_GET_QUERY_BYTES = 2048;
+const DEFAULT_MAX_SAME_ORIGIN_URL_BYTES = 4096;
+const DEFAULT_MAX_SAME_ORIGIN_HEADER_BYTES = 4096;
+const MAX_JSON_SCAN_DEPTH = 16;
+const MAX_JSON_SCAN_NODES = 2048;
+const MAX_JSON_SCAN_CHARS = 131_072;
+const MAX_JSON_PARSE_BYTES = 262_144;
+let guardInstanceCounter = 0;
 
 function normalizeOrigin(raw) {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -105,12 +149,16 @@ function resilientDecodePercentEncoded(str) {
   });
 }
 
-function decodeBase64Candidate(raw) {
+function decodeBase64Candidate(raw, allowTrimTrailingRemainder = false) {
   if (typeof raw !== 'string') return '';
-  const unpadded = raw.replace(/=+$/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  let unpadded = raw.replace(/=+$/g, '').replace(/-/g, '+').replace(/_/g, '/');
   if (unpadded.length < 8) return '';
-  const rem = unpadded.length % 4;
-  if (rem === 1) return '';
+  let rem = unpadded.length % 4;
+  if (rem === 1) {
+    if (!allowTrimTrailingRemainder || unpadded.length < 9) return '';
+    unpadded = unpadded.slice(0, -1);
+    rem = 0;
+  }
   const padded = rem === 0 ? unpadded : unpadded + '='.repeat(4 - rem);
   try {
     return Buffer.from(padded, 'base64').toString('utf8');
@@ -132,50 +180,197 @@ function collectDecodedBase64CandidatesLower(sources) {
   const seenCandidates = new Set();
   let candidateCount = 0;
   let scannedChars = 0;
+  let truncated = false;
+  let truncatedReason = null;
 
-  const tryDecode = (cand) => {
-    if (candidateCount >= MAX_B64_CANDIDATES || scannedChars >= MAX_B64_SCAN_CHARS) {
+  const markTruncated = (reason) => {
+    if (!truncated) {
+      truncated = true;
+      truncatedReason = reason;
+    }
+  };
+
+  const tryDecode = (cand, allowTrim = false) => {
+    if (cand.length < 12 || seenCandidates.has(cand)) return true;
+    if (candidateCount >= MAX_B64_CANDIDATES) {
+      markTruncated(
+        `base64-scan-limit-exceeded: MAX_B64_CANDIDATES (${MAX_B64_CANDIDATES}) reached`
+      );
       return false;
     }
-    if (cand.length < 12 || seenCandidates.has(cand)) return true;
+    if (scannedChars >= MAX_B64_SCAN_CHARS) {
+      markTruncated(
+        `base64-scan-limit-exceeded: MAX_B64_SCAN_CHARS (${MAX_B64_SCAN_CHARS}) reached`
+      );
+      return false;
+    }
     const remaining = MAX_B64_SCAN_CHARS - scannedChars;
-    const bounded = cand.length > remaining ? cand.slice(0, remaining) : cand;
+    let bounded = cand;
+    if (cand.length > remaining) {
+      bounded = cand.slice(0, remaining);
+      markTruncated(
+        `base64-scan-limit-exceeded: MAX_B64_SCAN_CHARS (${MAX_B64_SCAN_CHARS}) reached`
+      );
+    }
     seenCandidates.add(cand);
     candidateCount += 1;
     scannedChars += bounded.length;
-    const decoded = decodeBase64Candidate(bounded);
+    const decoded = decodeBase64Candidate(bounded, allowTrim);
     if (decoded) {
       decodedChunks.push(decoded.toLowerCase());
     }
-    return true;
+    return !truncated;
   };
 
   for (const src of sources) {
     if (typeof src !== 'string' || src.length < 12) continue;
-    if (candidateCount >= MAX_B64_CANDIDATES || scannedChars >= MAX_B64_SCAN_CHARS) break;
+    if (truncated) break;
     BASE64_CANDIDATE_RE.lastIndex = 0;
     let match;
     while ((match = BASE64_CANDIDATE_RE.exec(src)) !== null) {
       const cand = match[0];
-      if (!tryDecode(cand)) break;
-      // URL paths use `/` as a separator while standard base64 uses `/` as an alphabet char;
-      // also decode `/`-delimited path segments so prefix length cannot shift quartet alignment.
-      if (cand.includes('/')) {
-        for (const seg of cand.split('/')) {
-          if (seg.length >= 12 && !tryDecode(seg)) break;
+      if (!tryDecode(cand, true)) break;
+
+      // Probe 1..3 character alignment offsets on base64/base64url tokens so
+      // prefixes like `ab-U0VDUkVU...`, `ab_U0VDUkVU...`, or `xU0VDUkVU...`
+      // cannot shift 4-char quartet alignment to evade detection.
+      for (let offset = 1; offset <= 3; offset++) {
+        if (cand.length - offset < 12) break;
+        if (!tryDecode(cand.slice(offset), true)) break;
+      }
+      if (truncated) break;
+
+      // URL paths and token IDs commonly use `/`, `-`, and `_` as separators while
+      // base64/base64url also include them in their alphabet. Extract delimited
+      // sub-tokens in addition to offset probes.
+      if (cand.includes('/') || cand.includes('-') || cand.includes('_')) {
+        for (const seg of cand.split(/[/_-]+/)) {
+          if (seg.length >= 12 && !tryDecode(seg, true)) break;
         }
+        if (truncated) break;
       }
     }
   }
 
-  return decodedChunks;
+  return { decodedChunks, truncated, truncatedReason };
+}
+
+/**
+ * Recursively collect all object keys and string values from a parsed JSON value,
+ * bounded by depth, node count, and total character count.
+ */
+export function collectParsedJsonStrings(root, limits = {}) {
+  const maxDepth =
+    typeof limits.maxDepth === 'number' && limits.maxDepth > 0
+      ? limits.maxDepth
+      : MAX_JSON_SCAN_DEPTH;
+  const maxNodes =
+    typeof limits.maxNodes === 'number' && limits.maxNodes > 0
+      ? limits.maxNodes
+      : MAX_JSON_SCAN_NODES;
+  const maxChars =
+    typeof limits.maxChars === 'number' && limits.maxChars > 0
+      ? limits.maxChars
+      : MAX_JSON_SCAN_CHARS;
+
+  const strings = [];
+  let nodeCount = 0;
+  let totalChars = 0;
+  let truncated = false;
+  let truncatedReason = null;
+
+  const markTruncated = (reason) => {
+    if (!truncated) {
+      truncated = true;
+      truncatedReason = reason;
+    }
+  };
+
+  const pushString = (str) => {
+    if (!str) return true;
+    if (totalChars >= maxChars) {
+      markTruncated(`json-scan-limit-exceeded: MAX_JSON_SCAN_CHARS (${maxChars}) reached`);
+      return false;
+    }
+    const remaining = maxChars - totalChars;
+    if (str.length > remaining) {
+      strings.push(str.slice(0, remaining));
+      totalChars = maxChars;
+      markTruncated(`json-scan-limit-exceeded: MAX_JSON_SCAN_CHARS (${maxChars}) reached`);
+      return false;
+    }
+    strings.push(str);
+    totalChars += str.length;
+    return true;
+  };
+
+  const stack = [{ value: root, depth: 0 }];
+  while (stack.length > 0 && !truncated) {
+    const { value, depth } = stack.pop();
+    if (value == null) continue;
+    nodeCount += 1;
+    if (nodeCount > maxNodes) {
+      markTruncated(`json-scan-limit-exceeded: MAX_JSON_SCAN_NODES (${maxNodes}) reached`);
+      break;
+    }
+
+    if (typeof value === 'string') {
+      pushString(value);
+      continue;
+    }
+
+    if (typeof value !== 'object') continue;
+
+    if (depth >= maxDepth) {
+      markTruncated(`json-scan-limit-exceeded: MAX_JSON_SCAN_DEPTH (${maxDepth}) reached`);
+      break;
+    }
+
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i--) {
+        stack.push({ value: value[i], depth: depth + 1 });
+      }
+    } else {
+      const entries = Object.entries(value);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [k, v] = entries[i];
+        if (!pushString(k)) break;
+        stack.push({ value: v, depth: depth + 1 });
+      }
+    }
+  }
+
+  return { strings, truncated, truncatedReason };
+}
+
+function tryParseJsonForScan(text, forceJson = false) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const first = trimmed[0];
+  const looksLikeJson = first === '{' || first === '[' || first === '"';
+  if (!forceJson && !looksLikeJson) return null;
+  if (trimmed.length > MAX_JSON_PARSE_BYTES) {
+    return {
+      ok: false,
+      parsed: undefined,
+      truncated: true,
+      truncatedReason: `json-scan-limit-exceeded: JSON text (${trimmed.length} chars) exceeds MAX_JSON_PARSE_BYTES (${MAX_JSON_PARSE_BYTES})`,
+    };
+  }
+  try {
+    return { ok: true, parsed: JSON.parse(trimmed), truncated: false, truncatedReason: null };
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Scan a string or Buffer for any synthetic secret markers (raw, case-insensitive,
- * URL-encoded, base64, base64url, or inside base64-encoded payloads/substrings).
+ * URL-encoded, base64, base64url, decoded base64 substrings, or JSON-unescaped
+ * keys/string values such as `\uXXXX` escapes).
  */
-export function findMarkerHits(input, compiledMarkers) {
+export function findMarkerHits(input, compiledMarkers, scanOptions = null) {
   if (!compiledMarkers || compiledMarkers.length === 0 || input == null) return [];
 
   const text = Buffer.isBuffer(input)
@@ -193,6 +388,9 @@ export function findMarkerHits(input, compiledMarkers) {
 
   if (!text && !latin1Lower) return [];
 
+  const onTruncated =
+    scanOptions && typeof scanOptions.onTruncated === 'function' ? scanOptions.onTruncated : null;
+
   const lower = text.toLowerCase();
   const decodedUriRawOnce = resilientDecodePercentEncoded(text);
   const decodedUriPlusOnce = resilientDecodePercentEncoded(text.replace(/\+/g, ' '));
@@ -204,25 +402,71 @@ export function findMarkerHits(input, compiledMarkers) {
   const decodedWholeB64Lower = decodedWholeB64 ? decodedWholeB64.toLowerCase() : '';
   const b64Sources =
     decodedUriRawOnce !== text ? [text, decodedUriRawOnce] : [text];
-  const decodedSubB64Chunks = collectDecodedBase64CandidatesLower(b64Sources);
+  const b64Scan = collectDecodedBase64CandidatesLower(b64Sources);
+  if (b64Scan.truncated && onTruncated) {
+    onTruncated(b64Scan.truncatedReason);
+  }
+  const decodedSubB64Chunks = b64Scan.decodedChunks;
 
   const hits = [];
+  const hitMarkerSet = new Set();
   for (const m of compiledMarkers) {
     if (lower.includes(m.lower) || (latin1Lower && latin1Lower.includes(m.lower))) {
       hits.push({ marker: m.marker, encoding: 'plain' });
+      hitMarkerSet.add(m.marker);
     } else if (decodedUriLower.includes(m.lower) || lower.includes(m.urlEncodedLower)) {
       hits.push({ marker: m.marker, encoding: 'url-encoded' });
+      hitMarkerSet.add(m.marker);
     } else if (text.includes(m.b64) || (m.b64NoPad.length >= 6 && text.includes(m.b64NoPad))) {
       hits.push({ marker: m.marker, encoding: 'base64' });
+      hitMarkerSet.add(m.marker);
     } else if (m.b64Url.length >= 6 && text.includes(m.b64Url)) {
       hits.push({ marker: m.marker, encoding: 'base64url' });
+      hitMarkerSet.add(m.marker);
     } else if (
       (decodedWholeB64Lower && decodedWholeB64Lower.includes(m.lower)) ||
       decodedSubB64Chunks.some((chunk) => chunk.includes(m.lower))
     ) {
       hits.push({ marker: m.marker, encoding: 'decoded-base64' });
+      hitMarkerSet.add(m.marker);
     }
   }
+
+  // Also parse valid JSON text and scan all decoded keys & string values so
+  // JSON unicode escapes (e.g. `\u0053\u0045\u0043\u0052\u0045\u0054`) cannot bypass scanning.
+  if (!scanOptions?.skipJsonParse) {
+    const jsonAttempt = tryParseJsonForScan(text, Boolean(scanOptions?.forceJson));
+    if (jsonAttempt) {
+      if (jsonAttempt.truncated && onTruncated) {
+        onTruncated(jsonAttempt.truncatedReason);
+      } else if (jsonAttempt.ok) {
+        const collected = collectParsedJsonStrings(jsonAttempt.parsed);
+        if (collected.truncated && onTruncated) {
+          onTruncated(collected.truncatedReason);
+        }
+        const remainingMarkers = compiledMarkers.filter((m) => !hitMarkerSet.has(m.marker));
+        if (remainingMarkers.length > 0) {
+          for (const str of collected.strings) {
+            const subHits = findMarkerHits(str, remainingMarkers, {
+              skipJsonParse: true,
+              onTruncated,
+            });
+            for (const subHit of subHits) {
+              if (!hitMarkerSet.has(subHit.marker)) {
+                hitMarkerSet.add(subHit.marker);
+                hits.push({
+                  marker: subHit.marker,
+                  encoding:
+                    subHit.encoding === 'plain' ? 'json-decoded' : `json-${subHit.encoding}`,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   return hits;
 }
 
@@ -251,12 +495,34 @@ export function normalizeTelemetryRules(rulesInput = []) {
         String(m).toUpperCase()
       )
     );
-    const allowedFields = Array.isArray(rule.allowedFields)
-      ? new Set(rule.allowedFields.map((k) => String(k)))
-      : null;
     const allowedQueryKeys = Array.isArray(rule.allowedQueryKeys)
-      ? new Set(rule.allowedQueryKeys.map((k) => String(k)))
+      ? new Set(rule.allowedQueryKeys.map((k) => String(k).trim()).filter(Boolean))
       : null;
+
+    const isReadOnlyOnly = [...methods].every((m) => READ_ONLY_METHODS.has(m));
+    let allowedFields = null;
+    if (rule.allowedFields !== undefined) {
+      if (!Array.isArray(rule.allowedFields)) {
+        throw new Error(
+          `allowedTelemetry[${index}].allowedFields must be a non-empty array of field names`
+        );
+      }
+      const cleanedFields = rule.allowedFields.map((k) => String(k).trim()).filter(Boolean);
+      if (cleanedFields.length === 0) {
+        throw new Error(
+          `allowedTelemetry[${index}].allowedFields must be non-empty (omitting or leaving allowedFields empty is forbidden)`
+        );
+      }
+      allowedFields = new Set(cleanedFields);
+    } else if (!isReadOnlyOnly) {
+      throw new Error(
+        `allowedTelemetry[${index}] must explicitly specify a non-empty "allowedFields" array (omitting allowedFields is forbidden)`
+      );
+    } else if (!allowedQueryKeys || allowedQueryKeys.size === 0) {
+      throw new Error(
+        `allowedTelemetry[${index}] must explicitly specify a non-empty "allowedFields" array (or "allowedQueryKeys" for read-only methods)`
+      );
+    }
     const maxBytes =
       typeof rule.maxBytes === 'number' && rule.maxBytes > 0
         ? rule.maxBytes
@@ -283,9 +549,23 @@ export function normalizeTelemetryRules(rulesInput = []) {
 }
 
 /**
- * Validate a telemetry payload against a flat-schema rule.
+ * Validate a telemetry payload against a flat-schema rule, and optionally scan
+ * all JSON-decoded keys and string values against compiled secret markers.
  */
-export function validateTelemetryPayload(bodyBuffer, rule) {
+export function validateTelemetryPayload(
+  bodyBuffer,
+  rule,
+  compiledMarkers = null,
+  scanOptions = null
+) {
+  if (!rule || !rule.allowedFields || rule.allowedFields.size === 0) {
+    return {
+      ok: false,
+      code: 'telemetry-schema-violation',
+      reason: 'Telemetry rule must explicitly specify non-empty allowedFields',
+    };
+  }
+
   const bodyBytes = bodyBuffer ? bodyBuffer.byteLength : 0;
   if (bodyBytes > rule.maxBytes) {
     return {
@@ -324,7 +604,7 @@ export function validateTelemetryPayload(bodyBuffer, rule) {
   }
 
   for (const [key, value] of Object.entries(parsed)) {
-    if (rule.allowedFields && !rule.allowedFields.has(key)) {
+    if (!rule.allowedFields.has(key)) {
       return {
         ok: false,
         code: 'telemetry-schema-violation',
@@ -345,6 +625,33 @@ export function validateTelemetryPayload(bodyBuffer, rule) {
         code: 'telemetry-schema-violation',
         reason: `Telemetry field "${key}" exceeds max string length (${value.length} > ${rule.maxFieldLength})`,
       };
+    }
+  }
+
+  if (Array.isArray(compiledMarkers) && compiledMarkers.length > 0) {
+    const onTruncated =
+      scanOptions && typeof scanOptions.onTruncated === 'function'
+        ? scanOptions.onTruncated
+        : null;
+    const collected = collectParsedJsonStrings(parsed);
+    if (collected.truncated && onTruncated) {
+      onTruncated(collected.truncatedReason);
+    }
+    for (const str of collected.strings) {
+      const hits = findMarkerHits(str, compiledMarkers, {
+        skipJsonParse: true,
+        onTruncated,
+      });
+      if (hits.length > 0) {
+        const hit = hits[0];
+        return {
+          ok: false,
+          code: 'secret-marker-leak',
+          marker: hit.marker,
+          encoding: hit.encoding === 'plain' ? 'json-decoded' : `json-${hit.encoding}`,
+          reason: `Telemetry JSON payload leaked secret marker "${hit.marker}"`,
+        };
+      }
     }
   }
 
@@ -429,21 +736,141 @@ function getLivePageOrigin(page) {
   return null;
 }
 
+function getHeaderValueCaseInsensitive(headersObj, targetLowerName) {
+  if (!headersObj || typeof headersObj !== 'object') return '';
+  for (const [k, v] of Object.entries(headersObj)) {
+    if (k.toLowerCase() === targetLowerName) {
+      return String(v ?? '');
+    }
+  }
+  return '';
+}
+
+function webrtcInitScript({ callbackName, storeKey }) {
+  const g = globalThis;
+  const installedKey = `${storeKey}__installed`;
+  if (!Array.isArray(g[storeKey])) {
+    try {
+      Object.defineProperty(g, storeKey, {
+        value: [],
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch {
+      g[storeKey] = [];
+    }
+  }
+  const docId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  let seq = 0;
+  const record = (api, args) => {
+    let iceServers = [];
+    try {
+      const cfg = args && args[0];
+      if (cfg && typeof cfg === 'object' && Array.isArray(cfg.iceServers)) {
+        iceServers = cfg.iceServers.map((s) => ({
+          urls: s && s.urls !== undefined ? s.urls : undefined,
+          username: s && typeof s.username === 'string' ? s.username : undefined,
+        }));
+      }
+    } catch {
+      // ignore malformed RTCConfiguration
+    }
+    const entry = {
+      docId,
+      seq: ++seq,
+      api,
+      iceServers,
+      pageUrl: typeof g.location?.href === 'string' ? g.location.href : '',
+      timestamp: new Date().toISOString(),
+    };
+    if (Array.isArray(g[storeKey])) {
+      g[storeKey].push(entry);
+    }
+    try {
+      if (callbackName && typeof g[callbackName] === 'function') {
+        g[callbackName](entry);
+      }
+    } catch {
+      // ignore callback transport errors; flush() also drains g[storeKey]
+    }
+  };
+  let hookOk = true;
+  for (const api of ['RTCPeerConnection', 'webkitRTCPeerConnection']) {
+    const Orig = g[api];
+    if (typeof Orig !== 'function') continue;
+    if (Orig.__privacyAuditWrapped) continue;
+    const Wrapped = new Proxy(Orig, {
+      get(target, prop, receiver) {
+        if (prop === '__privacyAuditWrapped') return true;
+        return Reflect.get(target, prop, receiver);
+      },
+      construct(target, argArray, newTarget) {
+        record(api, argArray);
+        return Reflect.construct(target, argArray, newTarget);
+      },
+      apply(target, thisArg, argArray) {
+        record(api, argArray);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
+    try {
+      g[api] = Wrapped;
+    } catch {
+      // fall through to Object.defineProperty attempt below
+    }
+    if (g[api] !== Wrapped) {
+      try {
+        Object.defineProperty(g, api, {
+          value: Wrapped,
+          writable: true,
+          configurable: true,
+        });
+      } catch {
+        // non-configurable & non-writable global cannot be wrapped
+      }
+    }
+    if (g[api] !== Wrapped) {
+      hookOk = false;
+    }
+  }
+  try {
+    Object.defineProperty(g, installedKey, {
+      value: hookOk,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  } catch {
+    try {
+      g[installedKey] = hookOk;
+    } catch {
+      // ignore
+    }
+  }
+  return hookOk;
+}
+
 /**
  * Create a Playwright zero-upload & zero-secret-leak guard attached to `page`.
  *
  * Inspects:
  * - ALL HTTP methods (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, etc.)
  * - WebSocket handshakes and every outbound `framesent` payload
- * - Destination origins (same-origin + explicitly allowlisted telemetry rules only)
+ * - Destination origins (snapshotted initial origin + explicitly allowlisted origins/telemetry rules)
  * - Exact `(origin, pathname, allowedFields)` flat-schema cookieless telemetry rules
- * - Synthetic secret markers across URL path/query, headers, bodies, and WS frames
- *   across success, error, and cancellation phases.
+ * - Synthetic secret markers across URL path/query, headers, bodies (including JSON `\uXXXX` escapes),
+ *   and WS frames across success, error, and cancellation phases.
+ * - Page-document WebRTC (`RTCPeerConnection` / `webkitRTCPeerConnection`) instantiation via `addInitScript`.
  */
 export function createZeroUploadGuard(page, options = {}) {
   if (!page || typeof page.on !== 'function') {
     throw new Error('createZeroUploadGuard requires a Playwright Page (or EventEmitter-compatible object)');
   }
+
+  const instanceId = ++guardInstanceCounter;
+  const webrtcStoreKey = `__privacyAuditWebRtcEvents_${instanceId}`;
+  const webrtcCallbackName = `__privacyAuditReportWebRtc_${instanceId}`;
 
   const explicitSameOrigins = new Set(
     (Array.isArray(options.allowedOrigins) ? options.allowedOrigins : []).map(normalizeOrigin)
@@ -452,6 +879,16 @@ export function createZeroUploadGuard(page, options = {}) {
     explicitSameOrigins.add(normalizeOrigin(options.origin));
   }
   const allowPageOrigin = options.allowPageOrigin !== false;
+  const allowWebRtc = options.allowWebRtc === true;
+
+  // Snapshot the trusted initial page origin ONCE when the auditor attaches (or from explicit
+  // `initialOrigin`). Never dynamically trust later cross-origin redirect destinations (`page.url()`).
+  let snapshottedPageOrigin = null;
+  if (typeof options.initialOrigin === 'string' && options.initialOrigin.trim()) {
+    snapshottedPageOrigin = normalizeOrigin(options.initialOrigin);
+  } else if (allowPageOrigin) {
+    snapshottedPageOrigin = getLivePageOrigin(page);
+  }
 
   const telemetryRules = normalizeTelemetryRules(options.allowedTelemetry || []);
   const allowedWebSocketOrigins = new Set(
@@ -464,29 +901,50 @@ export function createZeroUploadGuard(page, options = {}) {
     typeof options.maxGetQueryBytes === 'number' && options.maxGetQueryBytes > 0
       ? options.maxGetQueryBytes
       : DEFAULT_MAX_GET_QUERY_BYTES;
+  const maxSameOriginUrlBytes =
+    typeof options.maxSameOriginUrlBytes === 'number' && options.maxSameOriginUrlBytes > 0
+      ? options.maxSameOriginUrlBytes
+      : DEFAULT_MAX_SAME_ORIGIN_URL_BYTES;
+  const maxSameOriginHeaderBytes =
+    typeof options.maxSameOriginHeaderBytes === 'number' && options.maxSameOriginHeaderBytes > 0
+      ? options.maxSameOriginHeaderBytes
+      : DEFAULT_MAX_SAME_ORIGIN_HEADER_BYTES;
 
   const violations = [];
   const events = [];
   const incompleteCoverage = [];
+  const seenIncompleteReasons = new Set();
   const wsCleanupFns = [];
   const wsPageCleanupFns = [];
   const pendingHeaderChecks = new Set();
+  const pendingSetupChecks = new Set();
   const seenRequests = new WeakSet();
   const seenFailedRequests = new WeakSet();
   const seenWebSockets = new WeakSet();
   const attachedWsPages = new WeakSet();
+  const seenWebRtcEventKeys = new Set();
   const wsHandshakeQueueByUrl = new Map();
   const cdpWsUrlByRequestId = new Map();
   const unobservedWsQueueByUrl = new Map();
   let observedWsCount = 0;
   let inspectedWsHandshakeCount = 0;
+  let webrtcMonitored = false;
   let resetGeneration = 0;
   let currentPhase = typeof options.initialPhase === 'string' ? options.initialPhase : 'default';
 
   const recordIncompleteCoverage = (generation, reason) => {
     if (generation !== resetGeneration) return;
+    if (seenIncompleteReasons.has(reason)) return;
+    seenIncompleteReasons.add(reason);
     incompleteCoverage.push(reason);
   };
+
+  const makeScanOptions = (generation, surface, url, extra = {}) => ({
+    ...extra,
+    onTruncated: (reason) => {
+      recordIncompleteCoverage(generation, `${reason} (${surface} on ${url})`);
+    },
+  });
 
   const getAllIncompleteCoverage = () => {
     const unobservedEntries = [];
@@ -511,11 +969,32 @@ export function createZeroUploadGuard(page, options = {}) {
     return [...incompleteCoverage, ...unobservedEntries];
   };
 
+  const maybeLockInitialPageOrigin = (req, parsedOrigin) => {
+    // Only lock lazily when the page was `about:blank` at attach time AND no explicit
+    // allowedOrigins/origin/initialOrigin were supplied. Lock ONCE on the first non-redirected
+    // document navigation (or first non-about:blank page URL), never on later redirects.
+    if (!allowPageOrigin || snapshottedPageOrigin || explicitSameOrigins.size > 0) {
+      return;
+    }
+    const isInitialDocNav =
+      typeof req?.isNavigationRequest === 'function'
+        ? req.isNavigationRequest() &&
+          !(typeof req.redirectedFrom === 'function' && req.redirectedFrom())
+        : false;
+    if (isInitialDocNav && parsedOrigin) {
+      snapshottedPageOrigin = parsedOrigin;
+      return;
+    }
+    const liveOrigin = getLivePageOrigin(page);
+    if (liveOrigin) {
+      snapshottedPageOrigin = liveOrigin;
+    }
+  };
+
   const getEffectiveSameOrigins = () => {
     const origins = new Set(explicitSameOrigins);
-    if (allowPageOrigin) {
-      const liveOrigin = getLivePageOrigin(page);
-      if (liveOrigin) origins.add(liveOrigin);
+    if (snapshottedPageOrigin) {
+      origins.add(snapshottedPageOrigin);
     }
     return origins;
   };
@@ -537,16 +1016,84 @@ export function createZeroUploadGuard(page, options = {}) {
     });
   };
 
+  const recordWebRtcEvent = (evt) => {
+    if (!evt || typeof evt !== 'object') return;
+    const api = typeof evt.api === 'string' ? evt.api : 'RTCPeerConnection';
+    const seqKey = `${evt.docId ?? ''}:${evt.seq ?? ''}:${api}:${evt.timestamp ?? ''}`;
+    if (seenWebRtcEventKeys.has(seqKey)) return;
+    seenWebRtcEventKeys.add(seqKey);
+
+    const iceServers = Array.isArray(evt.iceServers) ? evt.iceServers : [];
+    const pageUrl = typeof evt.pageUrl === 'string' ? evt.pageUrl : '';
+    events.push({
+      kind: 'webrtc',
+      phase: currentPhase,
+      api,
+      url: pageUrl,
+      iceServers,
+    });
+
+    if (!allowWebRtc) {
+      recordViolation({
+        phase: currentPhase,
+        type: 'unauthorized-webrtc',
+        api,
+        url: pageUrl,
+        iceServers,
+        reason: `Disallowed ${api} instantiation detected (pass allowWebRtc: true to opt in)`,
+      });
+    }
+
+    if (compiledMarkers.length > 0 && iceServers.length > 0) {
+      const iceHits = findMarkerHits(
+        JSON.stringify(iceServers),
+        compiledMarkers,
+        makeScanOptions(resetGeneration, 'webrtc-ice-servers', pageUrl || api)
+      );
+      for (const hit of iceHits) {
+        recordViolation({
+          phase: currentPhase,
+          type: 'webrtc-marker-leak',
+          surface: 'webrtc-ice-servers',
+          api,
+          url: pageUrl,
+          marker: hit.marker,
+          encoding: hit.encoding,
+        });
+      }
+    }
+  };
+
   const inspectHeadersForViolations = (headersObj, ctx) => {
     if (ctx.generation !== resetGeneration || !headersObj || typeof headersObj !== 'object') {
       return;
     }
 
+    let customHeaderBytes = 0;
+    const singleStandardHeaderLimit = Math.max(
+      maxSameOriginHeaderBytes,
+      DEFAULT_MAX_SAME_ORIGIN_HEADER_BYTES
+    );
+
     for (const [headerName, headerValue] of Object.entries(headersObj)) {
       const lowerName = headerName.toLowerCase();
+      const valStr = String(headerValue ?? '');
 
       if (compiledMarkers.length > 0) {
-        const headerHits = findMarkerHits(`${headerName}: ${String(headerValue ?? '')}`, compiledMarkers);
+        const scanOpts = makeScanOptions(ctx.generation, `header:${lowerName}`, ctx.url);
+        const headerHits = findMarkerHits(`${headerName}: ${valStr}`, compiledMarkers, scanOpts);
+        const trimmedVal = valStr.trim();
+        if (
+          trimmedVal &&
+          (trimmedVal[0] === '{' || trimmedVal[0] === '[' || trimmedVal[0] === '"')
+        ) {
+          const valHits = findMarkerHits(trimmedVal, compiledMarkers, scanOpts);
+          for (const vh of valHits) {
+            if (!headerHits.some((h) => h.marker === vh.marker)) {
+              headerHits.push(vh);
+            }
+          }
+        }
         for (const hit of headerHits) {
           const dedupeKey = `${lowerName}:${hit.marker}:${hit.encoding}`;
           if (!ctx.seenMarkerKeys.has(dedupeKey)) {
@@ -583,10 +1130,106 @@ export function createZeroUploadGuard(page, options = {}) {
           });
         }
       }
+
+      if (ctx.checkSameOriginHeaderSize) {
+        const entryBytes = Buffer.byteLength(`${headerName}: ${valStr}`, 'utf8');
+        if (!STANDARD_REQUEST_HEADERS.has(lowerName)) {
+          customHeaderBytes += entryBytes;
+        } else if (
+          lowerName !== 'cookie' &&
+          Buffer.byteLength(valStr, 'utf8') > singleStandardHeaderLimit &&
+          !ctx.reportedOversizedHeaders
+        ) {
+          ctx.reportedOversizedHeaders = true;
+          recordViolation({
+            phase: ctx.phase,
+            type: 'oversized-headers',
+            method: ctx.method,
+            url: ctx.url,
+            origin: ctx.origin,
+            pathname: ctx.pathname,
+            header: lowerName,
+            headerBytes: Buffer.byteLength(valStr, 'utf8'),
+            bodyBytes: ctx.bodyBytes,
+            reason: `Header "${lowerName}" (${Buffer.byteLength(valStr, 'utf8')} B) exceeds maxSameOriginHeaderBytes (${singleStandardHeaderLimit} B)`,
+          });
+        }
+      }
+    }
+
+    if (
+      ctx.checkSameOriginHeaderSize &&
+      customHeaderBytes > maxSameOriginHeaderBytes &&
+      !ctx.reportedOversizedHeaders
+    ) {
+      ctx.reportedOversizedHeaders = true;
+      recordViolation({
+        phase: ctx.phase,
+        type: 'oversized-headers',
+        method: ctx.method,
+        url: ctx.url,
+        origin: ctx.origin,
+        pathname: ctx.pathname,
+        headerBytes: customHeaderBytes,
+        bodyBytes: ctx.bodyBytes,
+        reason: `Custom request headers (${customHeaderBytes} B) exceed maxSameOriginHeaderBytes (${maxSameOriginHeaderBytes} B)`,
+      });
+    }
+  };
+
+  const drainWebRtcEventsFromPages = async () => {
+    if (!webrtcMonitored) return;
+    const pagesToDrain = new Set([page]);
+    if (browserContext && typeof browserContext.pages === 'function') {
+      try {
+        for (const p of browserContext.pages()) {
+          if (p) pagesToDrain.add(p);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const p of pagesToDrain) {
+      if (typeof p.evaluate !== 'function') continue;
+      if (typeof p.isClosed === 'function') {
+        try {
+          if (p.isClosed()) continue;
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        const drained = await p.evaluate((key) => {
+          const installed = Boolean(globalThis[`${key}__installed`]);
+          const list = globalThis[key];
+          const events = !Array.isArray(list) || list.length === 0 ? [] : list.splice(0, list.length);
+          return { installed, events };
+        }, webrtcStoreKey);
+        if (Array.isArray(drained)) {
+          for (const evt of drained) {
+            recordWebRtcEvent(evt);
+          }
+        } else if (drained && typeof drained === 'object') {
+          if (Array.isArray(drained.events)) {
+            for (const evt of drained.events) {
+              recordWebRtcEvent(evt);
+            }
+          }
+          if (drained.installed === false && getLivePageOrigin(p) !== null) {
+            webrtcMonitored = false;
+          }
+        }
+      } catch {
+        // Page may have navigated or closed before flush; real-time binding captures pre-close events
+      }
     }
   };
 
   const flush = async () => {
+    while (pendingSetupChecks.size > 0) {
+      await Promise.allSettled([...pendingSetupChecks]);
+    }
+    await drainWebRtcEventsFromPages();
     while (pendingHeaderChecks.size > 0) {
       await Promise.allSettled([...pendingHeaderChecks]);
     }
@@ -655,12 +1298,14 @@ export function createZeroUploadGuard(page, options = {}) {
       bodyBytes,
     });
 
+    maybeLockInitialPageOrigin(req, parsed.origin);
     const sameOrigins = getEffectiveSameOrigins();
     const isSameOrigin = sameOrigins.has(parsed.origin);
     const matchedTelemetry = findTelemetryRule(parsed.origin, parsed.pathname);
     const checkCookielessTelemetry = Boolean(
       matchedTelemetry && matchedTelemetry.methods.has(method) && matchedTelemetry.requireCookieless
     );
+    const checkSameOriginHeaderSize = Boolean(isSameOrigin || matchedTelemetry);
 
     const headerCtx = {
       phase: requestPhase,
@@ -671,13 +1316,19 @@ export function createZeroUploadGuard(page, options = {}) {
       pathname: parsed.pathname,
       bodyBytes,
       checkCookielessTelemetry,
+      checkSameOriginHeaderSize,
+      reportedOversizedHeaders: false,
       seenMarkerKeys: new Set(),
       seenSensitiveHeaders: new Set(),
     };
 
     // 1. Scan ALL outbound surfaces on EVERY method (including GET and HEAD) for synthetic markers
     if (compiledMarkers.length > 0) {
-      const urlHits = findMarkerHits(url, compiledMarkers);
+      const urlHits = findMarkerHits(
+        url,
+        compiledMarkers,
+        makeScanOptions(requestGeneration, parsed.search ? 'url-query' : 'url-path', url)
+      );
       for (const hit of urlHits) {
         recordViolation({
           phase: requestPhase,
@@ -732,9 +1383,17 @@ export function createZeroUploadGuard(page, options = {}) {
       pendingHeaderChecks.add(pending);
     }
 
+    const seenBodyMarkers = new Set();
     if (compiledMarkers.length > 0 && bodyBuffer && bodyBytes > 0) {
-      const bodyHits = findMarkerHits(bodyBuffer, compiledMarkers);
+      const contentType = getHeaderValueCaseInsensitive(syncHeaders, 'content-type').toLowerCase();
+      const forceJson = contentType.includes('json');
+      const bodyHits = findMarkerHits(
+        bodyBuffer,
+        compiledMarkers,
+        makeScanOptions(requestGeneration, 'request-body', url, { forceJson })
+      );
       for (const hit of bodyHits) {
+        seenBodyMarkers.add(hit.marker);
         recordViolation({
           phase: requestPhase,
           type: 'secret-marker-leak',
@@ -764,6 +1423,27 @@ export function createZeroUploadGuard(page, options = {}) {
         bodyBytes,
         reason: `Query string (${queryBytes} B) exceeds maxGetQueryBytes (${maxGetQueryBytes} B)`,
       });
+    }
+
+    // Enforce URL path+query byte cap on allowed same-origin and telemetry requests
+    if (isSameOrigin || matchedTelemetry) {
+      const urlPathQueryBytes = Buffer.byteLength(
+        `${parsed.pathname || ''}${parsed.search || ''}`,
+        'utf8'
+      );
+      if (urlPathQueryBytes > maxSameOriginUrlBytes) {
+        recordViolation({
+          phase: requestPhase,
+          type: 'oversized-url',
+          method,
+          url,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+          urlBytes: urlPathQueryBytes,
+          bodyBytes,
+          reason: `URL path+query (${urlPathQueryBytes} B) exceeds maxSameOriginUrlBytes (${maxSameOriginUrlBytes} B)`,
+        });
+      }
     }
 
     // 2. Enforce destination origin + exact (origin, pathname, flat-schema) telemetry rules
@@ -858,11 +1538,26 @@ export function createZeroUploadGuard(page, options = {}) {
           });
         }
       } else {
-        const check = validateTelemetryPayload(bodyBuffer, matchedTelemetry);
+        const check = validateTelemetryPayload(
+          bodyBuffer,
+          matchedTelemetry,
+          compiledMarkers,
+          makeScanOptions(requestGeneration, 'telemetry-json', url)
+        );
         if (!check.ok) {
+          if (check.code === 'secret-marker-leak' && seenBodyMarkers.has(check.marker)) {
+            return;
+          }
           recordViolation({
             phase: requestPhase,
             type: check.code,
+            ...(check.code === 'secret-marker-leak'
+              ? {
+                  surface: 'request-body',
+                  marker: check.marker,
+                  encoding: check.encoding,
+                }
+              : {}),
             method,
             url,
             origin: parsed.origin,
@@ -928,7 +1623,25 @@ export function createZeroUploadGuard(page, options = {}) {
     if (compiledMarkers.length === 0) return;
     for (const [headerName, headerValue] of Object.entries(headersObj)) {
       const lowerName = headerName.toLowerCase();
-      const hits = findMarkerHits(`${headerName}: ${String(headerValue ?? '')}`, compiledMarkers);
+      const valStr = String(headerValue ?? '');
+      const scanOpts = makeScanOptions(
+        wsCtx.generation,
+        `websocket-handshake-header:${lowerName}`,
+        wsCtx.wsUrl
+      );
+      const hits = findMarkerHits(`${headerName}: ${valStr}`, compiledMarkers, scanOpts);
+      const trimmedVal = valStr.trim();
+      if (
+        trimmedVal &&
+        (trimmedVal[0] === '{' || trimmedVal[0] === '[' || trimmedVal[0] === '"')
+      ) {
+        const valHits = findMarkerHits(trimmedVal, compiledMarkers, scanOpts);
+        for (const vh of valHits) {
+          if (!hits.some((h) => h.marker === vh.marker)) {
+            hits.push(vh);
+          }
+        }
+      }
       for (const hit of hits) {
         const dedupeKey = `${lowerName}:${hit.marker}:${hit.encoding}`;
         if (!wsCtx.seenMarkerKeys.has(dedupeKey)) {
@@ -1031,7 +1744,11 @@ export function createZeroUploadGuard(page, options = {}) {
     }
 
     if (compiledMarkers.length > 0) {
-      const urlHits = findMarkerHits(wsUrl, compiledMarkers);
+      const urlHits = findMarkerHits(
+        wsUrl,
+        compiledMarkers,
+        makeScanOptions(wsGeneration, 'websocket-url', wsUrl)
+      );
       for (const hit of urlHits) {
         recordViolation({
           phase: wsPhase,
@@ -1154,7 +1871,11 @@ export function createZeroUploadGuard(page, options = {}) {
       });
 
       if (compiledMarkers.length > 0 && payload != null) {
-        const frameHits = findMarkerHits(payload, compiledMarkers);
+        const frameHits = findMarkerHits(
+          payload,
+          compiledMarkers,
+          makeScanOptions(resetGeneration, 'websocket-framesent', wsUrl)
+        );
         for (const hit of frameHits) {
           recordViolation({
             type: 'websocket-marker-leak',
@@ -1306,6 +2027,90 @@ export function createZeroUploadGuard(page, options = {}) {
     }
   }
 
+  // Inject lightweight WebRTC constructor hook when addInitScript is available
+  // AND immediately patch already-loaded documents (addInitScript only runs on future navigations).
+  const initScriptTarget =
+    browserContext && typeof browserContext.addInitScript === 'function'
+      ? browserContext
+      : typeof page.addInitScript === 'function'
+        ? page
+        : null;
+  if (initScriptTarget) {
+    webrtcMonitored = true;
+    const initGeneration = resetGeneration;
+    let exposePromise = Promise.resolve();
+    if (typeof initScriptTarget.exposeFunction === 'function') {
+      exposePromise = Promise.resolve()
+        .then(() =>
+          initScriptTarget.exposeFunction(webrtcCallbackName, (evt) => {
+            recordWebRtcEvent(evt);
+          })
+        )
+        .catch(() => {
+          // Non-fatal: flush() still drains globalThis[webrtcStoreKey] via page.evaluate()
+        })
+        .finally(() => {
+          pendingSetupChecks.delete(exposePromise);
+        });
+      pendingSetupChecks.add(exposePromise);
+    }
+    const initPromise = Promise.resolve()
+      .then(() =>
+        initScriptTarget.addInitScript(webrtcInitScript, {
+          callbackName: webrtcCallbackName,
+          storeKey: webrtcStoreKey,
+        })
+      )
+      .catch((err) => {
+        webrtcMonitored = false;
+        const msg = err instanceof Error ? err.message : String(err);
+        recordIncompleteCoverage(initGeneration, `webrtc-init-script-failed: ${msg}`);
+      })
+      .finally(() => {
+        pendingSetupChecks.delete(initPromise);
+      });
+    pendingSetupChecks.add(initPromise);
+
+    // Patch any already-loaded non-about:blank pages immediately; if an already-loaded document
+    // cannot be instrumented via evaluate(), report webrtcMonitored honestly as false.
+    const existingPages = new Set([page]);
+    if (browserContext && typeof browserContext.pages === 'function') {
+      try {
+        for (const existingPage of browserContext.pages()) {
+          if (existingPage) existingPages.add(existingPage);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const existingPage of existingPages) {
+      if (getLivePageOrigin(existingPage) === null) continue;
+      if (typeof existingPage.evaluate !== 'function') {
+        webrtcMonitored = false;
+        continue;
+      }
+      const liveInjectPromise = exposePromise
+        .then(() =>
+          existingPage.evaluate(webrtcInitScript, {
+            callbackName: webrtcCallbackName,
+            storeKey: webrtcStoreKey,
+          })
+        )
+        .then((installed) => {
+          if (installed === false) {
+            webrtcMonitored = false;
+          }
+        })
+        .catch(() => {
+          webrtcMonitored = false;
+        })
+        .finally(() => {
+          pendingSetupChecks.delete(liveInjectPromise);
+        });
+      pendingSetupChecks.add(liveInjectPromise);
+    }
+  }
+
   const detach = () => {
     const off = typeof page.off === 'function' ? page.off.bind(page) : page.removeListener?.bind(page);
     if (off) {
@@ -1375,6 +2180,7 @@ export function createZeroUploadGuard(page, options = {}) {
       }
     },
     flush,
+    inspectRequest: onRequest,
     getViolations: () => [...violations],
     getIncompleteCoverage: () => getAllIncompleteCoverage(),
     getEvents: () => [...events],
@@ -1385,6 +2191,18 @@ export function createZeroUploadGuard(page, options = {}) {
         allIncomplete.length === 0 && pendingHeaderChecks.size === 0 && allWsInspected;
       const wsHandshakeHeadersChecked =
         observedWsCount > 0 && inspectedWsHandshakeCount === observedWsCount;
+      const coverageLimitations = [
+        'WebSocket connections initiated inside Dedicated/Shared/Service Workers are not emitted by Playwright page.on("websocket") (workerWebSocketsMonitored: false).',
+      ];
+      if (webrtcMonitored) {
+        coverageLimitations.push(
+          'WebRTC monitoring intercepts RTCPeerConnection / webkitRTCPeerConnection constructors in page documents via addInitScript, but does not inspect raw DTLS/SCTP media or data-channel packets.'
+        );
+      } else {
+        coverageLimitations.push(
+          'WebRTC (RTCPeerConnection / webkitRTCPeerConnection) monitoring requires page.addInitScript support (webrtcMonitored: false).'
+        );
+      }
       return {
         ok: violations.length === 0 && coverageComplete,
         coverageComplete,
@@ -1393,6 +2211,9 @@ export function createZeroUploadGuard(page, options = {}) {
         wsHandshakeHeadersChecked,
         observedWsCount,
         inspectedWsHandshakeCount,
+        webrtcMonitored,
+        workerWebSocketsMonitored: false,
+        coverageLimitations,
         violationCount: violations.length,
         eventCount: events.length,
         phasesObserved: [...new Set(events.map((e) => e.phase))],
@@ -1403,6 +2224,8 @@ export function createZeroUploadGuard(page, options = {}) {
       resetGeneration += 1;
       violations.length = 0;
       incompleteCoverage.length = 0;
+      seenIncompleteReasons.clear();
+      seenWebRtcEventKeys.clear();
       unobservedWsQueueByUrl.clear();
       wsHandshakeQueueByUrl.clear();
       cdpWsUrlByRequestId.clear();

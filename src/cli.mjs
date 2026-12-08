@@ -2,12 +2,156 @@
 // @origamitools/privacy-audit CLI (MIT License)
 // Runs a zero-upload & zero-secret-leak Playwright audit against a target URL.
 
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createZeroUploadGuard } from './index.mjs';
+import { createZeroUploadGuard, normalizeTelemetryRules } from './index.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
+
+function isPrivateIpv4Octets(a, b) {
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified / this network)
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  return false;
+}
+
+function parseIpv4Octets(str) {
+  const parts = str.split('.');
+  if (parts.length !== 4) return null;
+  const nums = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+function parseIpv6Groups(rawIp) {
+  const noZone = rawIp.split('%')[0].toLowerCase();
+  if (!noZone) return null;
+
+  let expanded = noZone;
+  const lastColon = expanded.lastIndexOf(':');
+  if (lastColon !== -1 && expanded.slice(lastColon + 1).includes('.')) {
+    const v4 = parseIpv4Octets(expanded.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    expanded = `${expanded.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = expanded.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parsePart = (segment) => {
+    if (!segment) return [];
+    const tokens = segment.split(':');
+    const out = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      out.push(parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parsePart(doubleColonParts[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parsePart(doubleColonParts[0]);
+  const right = parsePart(doubleColonParts[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+export function isPrivateIp(rawIp) {
+  if (typeof rawIp !== 'string') return false;
+  const cleaned = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!cleaned) return false;
+
+  const ipType = net.isIP(cleaned);
+  if (ipType === 4) {
+    const octets = parseIpv4Octets(cleaned);
+    return octets ? isPrivateIpv4Octets(octets[0], octets[1]) : false;
+  }
+  if (ipType === 6) {
+    const g = parseIpv6Groups(cleaned);
+    if (!g) return false;
+    const allZero = g.every((v) => v === 0);
+    if (allZero) return true; // ::
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+      return true; // ::1
+    }
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      // IPv4-mapped IPv6 ::ffff:a.b.c.d
+      return isPrivateIpv4Octets(g[6] >> 8, g[6] & 0xff);
+    }
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      // IPv4-compatible IPv6 ::a.b.c.d
+      return isPrivateIpv4Octets(g[6] >> 8, g[6] & 0xff);
+    }
+    if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA)
+    if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
+    return false;
+  }
+  return false;
+}
+
+export function isPrivateOrLocalHost(rawHostname) {
+  if (typeof rawHostname !== 'string') return true;
+  const host = rawHostname
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/g, '')
+    .toLowerCase();
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'local' ||
+    host.endsWith('.local')
+  ) {
+    return true;
+  }
+  return isPrivateIp(host);
+}
+
+async function assertHostNotPrivate(hostname, lookupFn) {
+  if (isPrivateOrLocalHost(hostname)) {
+    throw new Error(`Blocked private or local target host "${hostname}" (--block-private-ips)`);
+  }
+  const cleanHost = hostname.trim().replace(/^\[|\]$/g, '').replace(/\.+$/g, '');
+  if (net.isIP(cleanHost)) return;
+  let records;
+  try {
+    records = await lookupFn(cleanHost);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Blocked target host "${hostname}": DNS resolution failed under --block-private-ips (${msg})`
+    );
+  }
+  const list = Array.isArray(records) ? records : records ? [records] : [];
+  for (const entry of list) {
+    const addr = typeof entry === 'string' ? entry : entry?.address;
+    if (addr && isPrivateIp(addr)) {
+      throw new Error(
+        `Blocked target host "${hostname}" resolving to private IP ${addr} (--block-private-ips)`
+      );
+    }
+  }
+}
 
 export function formatHelp() {
   return `@origamitools/privacy-audit — Zero-upload network & WebSocket privacy auditor
@@ -30,6 +174,9 @@ Options:
   --allow-origin <origin>             Additional allowed same-site origin (repeatable)
   --timeout <ms>                      Navigation timeout in milliseconds (default: 15000)
   --wait-ms <ms>                      Post-load observation window in ms (default: 1500)
+  --block-private-ips                 Block localhost, .local, and private/link-local IPs
+                                      (127.0.0.0/8, 10/8, 172.16/12, 192.168/16, 169.254/16,
+                                      ::1, fc00::/7, fe80::/10) including DNS & redirects
   --no-sandbox                        Disable Chromium OS sandbox (root CI containers only;
                                       sandbox is enabled by default)
   --json                              Print machine-readable JSON audit report
@@ -120,6 +267,7 @@ export function parseCliArgs(argv) {
     allowedOrigins: [],
     timeoutMs: 15_000,
     waitMs: 1_500,
+    blockPrivateIps: false,
     noSandbox: false,
     json: false,
     help: false,
@@ -141,6 +289,8 @@ export function parseCliArgs(argv) {
       opts.json = true;
     } else if (arg === '--no-sandbox') {
       opts.noSandbox = true;
+    } else if (arg === '--block-private-ips') {
+      opts.blockPrivateIps = true;
     } else if (arg === '--url') {
       opts.url = requireValue('--url', ++i);
     } else if (arg === '--marker') {
@@ -180,6 +330,11 @@ export function parseCliArgs(argv) {
     if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
       throw new Error(`--url must use http:// or https:// (got "${parsedUrl.protocol}")`);
     }
+    if (opts.blockPrivateIps && isPrivateOrLocalHost(parsedUrl.hostname)) {
+      throw new Error(
+        `Blocked private or local target host "${parsedUrl.hostname}" (--block-private-ips)`
+      );
+    }
   }
 
   const allowedTelemetry = [];
@@ -187,6 +342,11 @@ export function parseCliArgs(argv) {
     allowedTelemetry.push(
       ...parseRouteSpec(spec, opts.telemetryOrigins, opts.defaultTelemetryFields)
     );
+  }
+
+  if (!opts.help && allowedTelemetry.length > 0) {
+    // Fail fast on malformed or missing allowedFields telemetry rules before launching Chromium
+    normalizeTelemetryRules(allowedTelemetry);
   }
 
   return {
@@ -205,6 +365,14 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
     return { exitCode: 0, help: true };
   }
 
+  const parsedTarget = new URL(opts.url);
+  const targetOrigin = parsedTarget.origin;
+  const lookupFn = deps.lookup || ((hostname) => dns.lookup(hostname, { all: true }));
+
+  if (opts.blockPrivateIps) {
+    await assertHostNotPrivate(parsedTarget.hostname, lookupFn);
+  }
+
   let playwright = deps.playwright || null;
   if (!playwright) {
     try {
@@ -220,7 +388,6 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
     }
   }
 
-  const targetOrigin = new URL(opts.url).origin;
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
   let browser;
   try {
@@ -243,11 +410,141 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
     const context = await browser.newContext();
     const page = await context.newPage();
     const guard = createZeroUploadGuard(page, {
+      initialOrigin: targetOrigin,
       allowedOrigins: [targetOrigin, ...opts.allowedOrigins],
       allowedTelemetry: opts.allowedTelemetry,
       markers: opts.markers,
       initialPhase: 'page-load',
     });
+
+    if (opts.blockPrivateIps && typeof context.route === 'function') {
+      const MAX_REDIRECT_HOPS = 10;
+      const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+      await context.route('**/*', async (route) => {
+        const req = route.request();
+        const reqUrl = req.url();
+        let reqParsed;
+        try {
+          reqParsed = new URL(reqUrl);
+        } catch {
+          await route.abort('blockedbyclient');
+          return;
+        }
+        if (reqParsed.protocol !== 'http:' && reqParsed.protocol !== 'https:') {
+          await route.continue();
+          return;
+        }
+        try {
+          await assertHostNotPrivate(reqParsed.hostname, lookupFn);
+        } catch {
+          await route.abort('blockedbyclient');
+          return;
+        }
+        // Fail closed if route.fetch/route.fulfill are unavailable: route.continue()
+        // lets Chromium follow 3xx redirects without re-invoking context.route().
+        if (typeof route.fetch !== 'function' || typeof route.fulfill !== 'function') {
+          await route.abort('blockedbyclient');
+          return;
+        }
+        try {
+          let currentUrl = reqUrl;
+          let currentMethod = typeof req.method === 'function' ? String(req.method() || 'GET').toUpperCase() : 'GET';
+          let bodyDropped = false;
+          let res = await route.fetch({ maxRedirects: 0 });
+          let hops = 0;
+          while (res && typeof res.status === 'function' && REDIRECT_STATUSES.has(res.status())) {
+            const headers = typeof res.headers === 'function' ? res.headers() : {};
+            const location = headers && typeof headers === 'object'
+              ? headers.location || headers.Location || ''
+              : '';
+            if (!location) break;
+            hops += 1;
+            if (hops > MAX_REDIRECT_HOPS) {
+              await route.abort('blockedbyclient');
+              return;
+            }
+            let nextParsed;
+            try {
+              nextParsed = new URL(String(location), currentUrl);
+            } catch {
+              await route.abort('blockedbyclient');
+              return;
+            }
+            if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+              await route.abort('blockedbyclient');
+              return;
+            }
+            try {
+              await assertHostNotPrivate(nextParsed.hostname, lookupFn);
+            } catch {
+              await route.abort('blockedbyclient');
+              return;
+            }
+            const status = res.status();
+            const dropBodyNow = status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST');
+            if (dropBodyNow) {
+              currentMethod = 'GET';
+              bodyDropped = true;
+            }
+            currentUrl = nextParsed.toString();
+            // Feed internally-followed redirect hops into the privacy guard so third-party origins,
+            // marker leaks in Location URLs, and forwarded headers are audited just like browser hops.
+            if (typeof guard.inspectRequest === 'function') {
+              const syncReqHeaders = typeof req.headers === 'function' ? req.headers() : {};
+              const hopHeaders =
+                syncReqHeaders && typeof syncReqHeaders === 'object' ? { ...syncReqHeaders } : {};
+              delete hopHeaders.host;
+              delete hopHeaders.Host;
+              if (bodyDropped) {
+                delete hopHeaders['content-length'];
+                delete hopHeaders['Content-Length'];
+                delete hopHeaders['content-type'];
+                delete hopHeaders['Content-Type'];
+              }
+              const hopUrl = currentUrl;
+              const hopMethod = currentMethod;
+              const hopBodyDropped = bodyDropped;
+              guard.inspectRequest({
+                url: () => hopUrl,
+                method: () => hopMethod,
+                headers: () => hopHeaders,
+                allHeaders: async () => {
+                  if (typeof req.allHeaders === 'function') {
+                    const all = await req.allHeaders();
+                    const merged = all && typeof all === 'object' ? { ...all } : { ...hopHeaders };
+                    delete merged.host;
+                    delete merged.Host;
+                    if (hopBodyDropped) {
+                      delete merged['content-length'];
+                      delete merged['Content-Length'];
+                      delete merged['content-type'];
+                      delete merged['Content-Type'];
+                    }
+                    return merged;
+                  }
+                  return hopHeaders;
+                },
+                postDataBuffer: () =>
+                  hopBodyDropped || typeof req.postDataBuffer !== 'function' ? null : req.postDataBuffer(),
+                isNavigationRequest: () => false,
+                redirectedFrom: () => req,
+              });
+            }
+            // Note: Playwright route.fetch() ignores `postData: undefined` and reuses the original
+            // request body; pass explicit empty string `''` when dropping the body on POST->GET redirects.
+            res = await route.fetch({
+              url: currentUrl,
+              method: currentMethod,
+              ...(bodyDropped ? { postData: '' } : {}),
+              maxRedirects: 0,
+            });
+          }
+          await route.fulfill({ response: res });
+        } catch {
+          await route.abort('failed');
+        }
+      });
+    }
 
     let navRes = null;
     let navigationError = null;
